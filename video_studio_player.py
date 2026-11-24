@@ -168,6 +168,9 @@ except Exception as _sync_err:  # pragma: no cover
     SYNC = None
     print("subtitle_sync yüklenemedi:", _sync_err)
 
+# ⇄ Karşılaştırma (A/B) modu: iki videoyu aynı karede, sol tık basılı = 2. video
+from compare_mode import CompareModeMixin  # noqa: E402
+
 # Windows dosya ilişkilendirmesiyle (bir video dosyasına çift tıklama) her
 # seferinde YENİ bir işlem başlar. Tek pencere kalması için bu isimde bir
 # yerel sunucu (Windows'ta named pipe, Linux/Mac'te unix socket) kuruyoruz;
@@ -330,7 +333,12 @@ class VideoFrame(QFrame):
 
     def wheelEvent(self, event):
         steps = event.angleDelta().y() / 120
-        self.window().adjust_volume(int(steps) * 5)
+        win = self.window()
+        if (event.modifiers() & Qt.ControlModifier) and getattr(win, "_cmp_active", False):
+            win._cmp_zoom_step(1 if steps > 0 else -1)
+            event.accept()
+            return
+        win.adjust_volume(int(steps) * 5)
         event.accept()
 
     def resizeEvent(self, event):
@@ -1760,7 +1768,7 @@ class MusicIDWorker(QThread):
 # --------------------------------------------------------------------------- #
 #  Ana pencere: UHF-Player oynatma özellikleri + döndür/kırp/dışa aktar
 # --------------------------------------------------------------------------- #
-class VideoStudioPlayer(QMainWindow):
+class VideoStudioPlayer(CompareModeMixin, QMainWindow):
     fullscreen_toggle_requested = pyqtSignal()
 
     def __init__(self):
@@ -1819,6 +1827,7 @@ class VideoStudioPlayer(QMainWindow):
         self._cursor_idle_timer.setInterval(100)
         self._cursor_idle_timer.timeout.connect(self._cursor_autohide_tick)
 
+        self._cmp_init_state()
         self._build_ui()
         self.fs_controls = FullscreenControls(self, self.SEEK_RANGE)
         self._connect_signals()
@@ -1891,6 +1900,11 @@ class VideoStudioPlayer(QMainWindow):
         self.btn_pin.setToolTip("Her Zaman Üstte Tut")
         # En-boy oranı düğmeleri (L/R mono gibi: biri işaretliyse o oran
         # uygulanır, ikisi de işaretsizse video orijinal oranına döner).
+        self.btn_cmp = QPushButton("⇄")
+        self.btn_cmp.setCheckable(True)
+        self.btn_cmp.setToolTip(
+            "Karşılaştırma modu: iki videoyu aynı karede karşılaştır; "
+            "Tab ile 1 ↔ 2 geçiş")
         self.btn_ar_43 = QPushButton("4:3")
         self.btn_ar_169 = QPushButton("16:9")
         self.btn_ar_43.setCheckable(True)
@@ -1903,7 +1917,7 @@ class VideoStudioPlayer(QMainWindow):
         self.btn_min.setToolTip("Küçült")
         self.btn_max.setToolTip("Büyüt")
         self.btn_close.setToolTip("Kapat")
-        for b in (self.btn_pin, self.btn_ar_43, self.btn_ar_169,
+        for b in (self.btn_pin, self.btn_cmp, self.btn_ar_43, self.btn_ar_169,
                   self.btn_min, self.btn_max, self.btn_close):
             b.setFixedSize(40, 32)
             b.setFocusPolicy(Qt.NoFocus)
@@ -1922,6 +1936,7 @@ class VideoStudioPlayer(QMainWindow):
         top_bar.setSpacing(0)
         top_bar.addWidget(self.btn_open)
         top_bar.addStretch(1)
+        top_bar.addWidget(self.btn_cmp)
         top_bar.addWidget(self.btn_ar_43)
         top_bar.addWidget(self.btn_ar_169)
         top_bar.addWidget(self.btn_pin)
@@ -1940,6 +1955,12 @@ class VideoStudioPlayer(QMainWindow):
         # Nedeni VideoFrame.__init__ içindeki yorumda açıklanıyor.
         self.video_frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
+        # ⇄ Karşılaştırma modundaki 2. video için ikinci mpv penceresi: video_frame'in
+        # TAM ÜZERİNE biner, mod kapalıyken gizlidir.
+        self.video_frame2 = VideoFrame()
+        self.video_frame2.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.video_frame2.hide()
+
         self.crop_overlay = CropOverlay()
 
         # ---- "sinyal yok" logosu: video açılana kadar ortada duran, eski
@@ -1953,11 +1974,13 @@ class VideoStudioPlayer(QMainWindow):
         video_area = QGridLayout()
         video_area.setContentsMargins(0, 0, 0, 0)
         video_area.addWidget(self.video_frame, 0, 0)
+        video_area.addWidget(self.video_frame2, 0, 0)
         video_area.addWidget(self.crop_overlay, 0, 0)
         video_area.addWidget(self.idle_logo, 0, 0)
         video_container = QWidget()
         video_container.setLayout(video_area)
         main_layout.addWidget(video_container, 1)
+        self._cmp_build_ui(video_container, main_layout)   # ⇄ 1 | 2 yuva paneli
         video_container.setCursor(Qt.ArrowCursor)
         self.idle_logo.raise_()
 
@@ -2248,6 +2271,7 @@ class VideoStudioPlayer(QMainWindow):
     def _connect_signals(self):
         self.btn_open.clicked.connect(self.open_dialog)
         self.btn_pin.toggled.connect(self._toggle_always_on_top)
+        self.btn_cmp.toggled.connect(self._set_compare)
         self.btn_ar_43.toggled.connect(self._on_ar_43_toggled)
         self.btn_ar_169.toggled.connect(self._on_ar_169_toggled)
         self.btn_min.clicked.connect(self.showMinimized)
@@ -2317,7 +2341,7 @@ class VideoStudioPlayer(QMainWindow):
         tüm kontrol widget'larının klavye odağını kapatıyoruz."""
         for w in (
             self.btn_open, self.btn_pin, self.btn_min, self.btn_max, self.btn_close,
-            self.btn_ar_43, self.btn_ar_169,
+            self.btn_cmp, self.btn_ar_43, self.btn_ar_169,
             self.play_btn, self.screenshot_btn, self.music_id_btn, self.chk_auto_rename,
             self.btn_mono_l, self.btn_mono_r, self.volume_slider,
             self.seek_slider, self.audio_combo, self.subtitle_combo,
@@ -2405,6 +2429,7 @@ class VideoStudioPlayer(QMainWindow):
         self._apply_rotation_to_player()
 
         QTimer.singleShot(700, self._on_video_ready)
+        self._cmp_on_main_opened(path)
         self.setFocus()
 
     def _on_video_ready(self):
@@ -2416,6 +2441,7 @@ class VideoStudioPlayer(QMainWindow):
             self.native_w, self.native_h = w, h
         self.populate_tracks()
         self._update_video_rect()
+        self._cmp_sync_view()
 
     # ------------------------------------------------------------- sürükle bırak
     def dragEnterEvent(self, event):
@@ -2432,6 +2458,9 @@ class VideoStudioPlayer(QMainWindow):
         if path.lower().endswith(".srt"):
             if self.current_path:
                 self.load_external_subtitle(path)
+        elif self._cmp_handle_drop([u.toLocalFile() for u in urls
+                                    if not u.toLocalFile().lower().endswith(".srt")]):
+            pass
         else:
             self.open_file(path)
 
@@ -2453,6 +2482,7 @@ class VideoStudioPlayer(QMainWindow):
             self.play_btn.setText("▶" if self.player.pause else "⏸")
         except Exception:
             pass
+        self._cmp_mirror_pause()
 
     def take_screenshot(self):
         if not self.current_path:
@@ -3154,6 +3184,9 @@ class VideoStudioPlayer(QMainWindow):
 
     # ------------------------------------------------------------- klavye
     def keyPressEvent(self, event):
+        if self._cmp_key(event):
+            event.accept()
+            return
         if event.key() == Qt.Key_Right:
             self.seek_relative(3)
         elif event.key() == Qt.Key_Left:
@@ -3178,6 +3211,7 @@ class VideoStudioPlayer(QMainWindow):
             for w in chrome_widgets:
                 w.setVisible(False)
             self.showFullScreen()
+        self._cmp_after_fullscreen()
         self._apply_content_margins()
         self._update_cursor_autohide()
         self.setFocus()
@@ -3435,6 +3469,7 @@ class VideoStudioPlayer(QMainWindow):
                 self.player["video-aspect-override"] = value
         except Exception as e:
             print("En-boy oranı uygulanamadı:", e)
+        self._cmp_sync_view()
         self._update_video_rect()
 
     # ------------------------------------------------------------------ #
@@ -3460,6 +3495,7 @@ class VideoStudioPlayer(QMainWindow):
             self.player["video-rotate"] = angle
         except Exception:
             pass
+        self._cmp_sync_view()
 
     # ------------------------------------------------------------------ #
     #  KIRPMA - görüntülenen (letterbox dışı) video alanını hesaplayıp
@@ -3604,6 +3640,7 @@ class VideoStudioPlayer(QMainWindow):
             self.film_end.update()
 
     def closeEvent(self, event):
+        self._cmp_shutdown()
         self._cancel_live_workers(wait_ms=3000)
         self._cancel_thumb_workers()
         for w in list(self._thumb_workers):
