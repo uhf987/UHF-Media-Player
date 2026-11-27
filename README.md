@@ -2,10 +2,15 @@
 
 PyQt5 + libmpv tabanlı, hafif bir video oynatıcı. Filmin sesinden **yapay zekâ ile altyazı üretir** ve bunu **bağlamı dikkate alarak Türkçeye çevirir**. Her şey yerel çalışır: ses, altyazı ve çeviri internete gönderilmez.
 
-> Altyazı özellikleri üç dosyadan oluşur: `video_studio_player.py` (oynatıcı ve arayüz), `live_subtitle.py` (Whisper, çeviri, model yönetimi) ve `subtitle_sync.py` (altyazı senkronlama).
+> Altyazı özellikleri üç dosyadan oluşur: `video_studio_player.py` (oynatıcı ve arayüz), `live_subtitle.py` (Whisper, çeviri, model yönetimi) ve `subtitle_sync.py` (altyazı senkronlama). Canlı yayın açma ve kayıt `live_stream.py` içindedir.
 
 ## Özellikler
 
+- **🔗 Canlı yayın (m3u8)** — Üst çubukta 📂'nin yanındaki 🔗 düğmesi link penceresini açar. Linki yapıştır (panoda bir http linki varsa hazır gelir), **▶ Oynat**'a bas; yayın doğrudan oynatıcıda açılır. Link 403 hatası veriyorsa pencerenin **Gelişmiş** bölümüne `Referer` (yayının bulunduğu site adresi) ve `User-Agent` yazılır; aynı bilgi hem oynatmada hem kayıtta kullanılır. Son girilen link ve gelişmiş ayarlar hatırlanır.
+- **● Kayıt** — Kırmızı ● düğmesi o anki canlı yayını ffmpeg ile `-c copy` (yeniden kodlama yok, kalite kaybı yok) diske kaydeder. Basınca başlar (düğme yanıp sönen **■ KAYIT** olur, yanında süre ve dosya boyutu görünür), tekrar basınca dosya düzgünce kapatılır. Kayıt sürerken yayını izlemeye devam edebilir, hatta başka bir videoya geçebilirsin; kayıt kendi başına sürer. Kayıt sürerken pencereyi kapatmaya çalışırsan sorar. **Sağ tık:** kayıt klasörünü seç/aç, biçimi seç (`.ts` varsayılan, `.mkv`, `.mp4`). Başarısız olursa nedeni ve (403/404 için) ne yapılacağı gösterilir.
+  - Kayıt, oynatıcıdan bağımsız bir ffmpeg işlemidir ve yayına ikinci bir bağlantı açar.
+  - Canlı yayında dosya gerektiren özellikler (🎙, 🌐, 🔄, 💾, ✂) çalışmaz; bunlar yerel dosyalar içindir.
+  - DRM korumalı (şifreli) yayınlar kaydedilemez.
 - **🎙 Altyazı** — Filmin sesini Whisper ile metne çevirir ve videonun yanına `film.ai.<dil>.srt` olarak kaydeder. Dosya zaten varsa yeniden üretmez, doğrudan yükler. İlerleme gösterilir, ikinci basışta işlem iptal edilir.
 - **🌐 Translate** — Üretilen altyazıyı TranslateGemma (Ollama) ile istediğin dile çevirir. Kaynak dil, Whisper'ın algıladığı dildir (kendiliğinden bulunur). Basınca hedef dil sorulur: üstte favori diller (varsayılan Türkçe ve İngilizce), altta listedeki tüm diller. Tüm altyazı baştan sona çevrilir, bitince `film.ai.<dil>.srt` olarak kaydedilir ve otomatik yüklenir. O dile çevrilmiş dosya zaten varsa yeniden çevrilmez, doğrudan yüklenir. İkinci basışta işlem iptal edilir.
 - **🔄 Senkronla** — Sürükleyip bıraktığın (ya da düğmeye basınca seçtiğin) altyazı filmle uyumsuzsa onu filme göre hizalar. Filmin sesinden çıkarılan Whisper altyazısı *referans* alınır; senin altyazının **metni korunur**, yalnızca zamanları düzeltilir. Sabit kaymayı (1–2 sn ya da dakikalarca), kare hızı farkını (25↔23.976 vb.) ve filmdeki kesinti/ek sahne farklarını (parça parça kayma) çözer. Referans (`film.ai.<dil>.srt`) yoksa önce 🎙 ile üretilir, bitince senkron otomatik başlar. Sonuç `<altyazı>.synced.srt` olarak kaydedilir ve yüklenir; orijinal dosya değişmez. Referans ve altyazı farklı dillerde olabilir. Eşleşme zayıfsa uyarı verir. Çalışırken tekrar basmak iptal eder.
@@ -15,7 +20,30 @@ PyQt5 + libmpv tabanlı, hafif bir video oynatıcı. Filmin sesinden **yapay zek
 - **📦 Model Ayarları** — Whisper modellerini indirme / silme / seçme penceresi. Yarım kalan indirme kaldığı yerden devam eder. TranslateGemma 4B / 12B / 27B seçimi ve kurulu olup olmadığının görünümü de burada.
 - Favori diller `%APPDATA%\UHF\live_subtitle.json` içindeki `favorite_langs` listesinden değiştirilebilir (ör. `["tr", "en", "de"]`).
 - Çeviri bloklar halinde, öncesi ve sonrası satırları bağlam vererek yapılır. Tekrar döngüsü (aynı yeri sürekli üretme) algılanır ve kurtarılır; cümleler birleştirilip yeniden bölünebildiği için Türkçe söz dizimi İngilizce satır bölünmesine bağlı kalmaz.
-- Oynatıcı: libmpv ile oynatma, altyazı konum/boyut ayarı, şarkı tanıma (shazamio), ffmpeg ile kırpma ve dışa aktarma.
+
+### Oynatıcı ve düzenleme
+
+- **Oynatma** — libmpv motoru. Taramalı (interlaced) kaynaklar otomatik algılanır ve oynatmada deinterlace uygulanır. Dosyayı 📂 ile aç, pencereye sürükle-bırak ya da dosya ilişkilendirmesiyle çift tıkla (hep tek pencere kalır, yeni video mevcut pencerede açılır). Sürüklediğin `.srt` altyazı olarak yüklenir.
+- **Ses ve altyazı** — 🔊 ses izi, 💬 altyazı izi seçimi, ⚙ altyazı boyutu/konumu. **L / R** düğmeleri bir kanal bozuk/sessizse diğerini iki hoparlörden de verir (mono).
+- **En-boy oranı** — **4:3** ve **16:9** düğmeleri görüntüyü o orana zorlar, tekrar basınca orijinale döner. 📌 pencereyi her zaman üstte tutar.
+- **🔄 Döndürme** — 90° saat yönü, 90° saat yönü tersi, 180°. Önizleme mpv'de gerçek döndürmeyle yapılır, dışa aktarmada aynı sonuç ffmpeg'e verilir.
+- **⛶ Kırpma** — Video üzerinde şeffaf bir kutu belirir; tutamaçlarla sürükleyip istediğin alanı seçersin. Kırpılacak boyut etikette görünür. Döndürme açıksa kırpma, döndürülmüş görüntü üzerinden seçilir.
+- **✂ Kesme (trim)** — Zaman çizgisindeki başlangıç/bitiş tutamaçlarını sürükle (sürüklerken video o ana atlar). **−1s / +1s** düğmeleriyle saniye hassasiyetinde ince ayar yapılır. Başlangıç ve bitiş çevresindeki kareler film şeridinde görünür; Ctrl + fare tekerleği adımı değiştirir, kareye tıklayınca o ana gidilir.
+- **💾 Dışa aktar** — Döndürme, kırpma ve kesme **tek bir ffmpeg çağrısında** uygulanır. Sonuç, orijinalin yanına `_cropped`, `_rotated`, `_kesildi` ekleriyle (ör. `film_cropped_rotated.mp4`) kaydedilir; orijinal değişmez. Video yeniden kodlanır ama kaynağın bitrate'i korunur, ses olduğu gibi kopyalanır, taramalı kaynakların tarama tipi korunur. Uygunsa donanım kodlayıcı (NVIDIA > Intel > AMD) kullanılır, 10-bit/HDR ya da taramalı kaynaklarda ya da donanım başarısız olursa CPU'ya (libx264) düşülür. İptal edilebilir. ffmpeg yoksa oynatıcı çalışır, yalnızca dışa aktarma devre dışı kalır.
+- **📷 Ekran görüntüsü** — Mevcut kareyi (altyazılar dahil) Masaüstüne `ekran_goruntusu_<tarih>.png` olarak kaydeder.
+- **🎵 Şarkı tanıma** — Zaman çizgisindeki konumdan ~10 saniyelik ses alıp Shazam (shazamio) ile tanır. Yanındaki ✓ işaretliyse dosyayı otomatik `Sanatçı - Şarkı` olarak yeniden adlandırır; işaretli değilse yalnızca sonucu gösterir. Tanınamazsa dosyaya dokunulmaz.
+- **⇄ Karşılaştırma modu** — İki videoyu (ör. orijinal ve upscale) aynı karede karşılaştırır. **Tab** ile 1 ↔ 2 geçilir, **Ctrl + tekerlek** ikisine birlikte yakınlaştırır, sol tık sürükleme görüntüyü kaydırır.
+
+### Kısayollar
+
+| Tuş / hareket | İş |
+|---|---|
+| `Boşluk` | Oynat / duraklat |
+| `←` / `→` | 3 sn geri / ileri |
+| Fare tekerleği | Ses ±5 |
+| Çift tık (video) | Tam ekran aç/kapat (`Esc` çıkar) |
+| `Tab` | Karşılaştırma modunda 1 ↔ 2 |
+| `Ctrl` + tekerlek | Karşılaştırma modunda yakınlaştır |
 
 ## Gereksinimler
 
@@ -24,7 +52,7 @@ PyQt5 + libmpv tabanlı, hafif bir video oynatıcı. Filmin sesinden **yapay zek
 | Python 3.10+ | Kaynak koddan çalıştırma |
 | `PyQt5`, `mpv` (python-mpv), `requests` | Arayüz, oynatma, Ollama/indirme |
 | libmpv (Windows: `libmpv-2.dll`) | Oynatma |
-| `ffmpeg` / `ffprobe` | Sesi çıkarma, dışa aktarma |
+| `ffmpeg` / `ffprobe` | Sesi çıkarma, dışa aktarma, ● canlı yayın kaydı |
 | Sesten metne motoru (aşağıya bak) | 🎙 |
 | [Ollama](https://ollama.com) + TranslateGemma | 🌐 |
 
@@ -73,6 +101,7 @@ python video_studio_player.py
 | `film.ai.en.srt` | Whisper çıktısı (dil kodu algılanan dildir) |
 | `film.ai.tr.srt`, `film.ai.de.srt`, … | TranslateGemma çıktısı (hedef dile göre) |
 | `*.part` | Üretim sürerken geçici dosya, bitince yeniden adlandırılır |
+| `canli_YYYYMMDD_HHMMSS.ts` | ● ile alınan canlı yayın kaydı (biçim sağ tıkla `.mkv`/`.mp4` yapılabilir) |
 
 ## Veri konumları (Windows)
 
@@ -80,12 +109,14 @@ python video_studio_player.py
 |---|---|
 | Whisper modelleri | `%LOCALAPPDATA%\UHF\whisper\faster-whisper-<ad>` |
 | Ayarlar (seçili modeller, eklenen klasörler) | `%APPDATA%\UHF\live_subtitle.json` |
+| Canlı yayın ayarları (son link, Referer/User-Agent, kayıt klasörü ve biçimi) | Kayıt defteri: `HKEY_CURRENT_USER\Software\UHF\UHF` |
+| Canlı yayın kayıtları (varsayılan) | `Videolar` klasörü (sağ tık ile değiştirilebilir) |
 
 Programı başka bilgisayara taşımak bu dosyaları taşımaz; her kullanıcı kendi modellerini 📦'tan indirir. Modelleri paketlemek istemezseniz bu klasörler dağıtıma girmez.
 
 ## Exe oluşturma (PyInstaller)
 
-`video_studio_player.py` ve `live_subtitle.py` aynı klasörde olmalıdır.
+`video_studio_player.py`, `live_stream.py` ve `live_subtitle.py` aynı klasörde olmalıdır.
 
 ```bash
 pyinstaller --onedir --windowed --noupx --name UHF --icon=icon.ico --add-data "icon.ico;." video_studio_player.py
@@ -97,6 +128,22 @@ Derlemeden sonra `libmpv-2.dll`, `ffmpeg.exe` ve `ffprobe.exe`'yi `dist\UHF\` i�
 
 Sesten metne motorunu exe'nin içine gömmek isterseniz temiz bir ortamda `faster-whisper` kurup `--collect-data faster_whisper --collect-binaries ctranslate2` ekleyin. `--collect-data` olmadan ses etkinliği tespiti (`silero_vad_v6.onnx`) pakete girmez ve tanıma çöker.
 
+### Antivirüs yanlış alarmı ve Nuitka ile derleme
+
+PyInstaller ile üretilen imzasız exe'ler bazı antivirüs motorlarınca (Defender dahil) şüpheli bulunabilir. Bunun kodla ilgisi olmadığı denendi: 5 satırlık boş bir PyQt5 penceresi (`QApplication` + `QLabel`) PyInstaller ile derlendiğinde de aynı motorlarca işaretlendi. `--onedir --noupx`, güncel PyInstaller ve bootloader'ı kaynaktan derlemek sonucu değiştirmedi. Aynı test dosyası **Nuitka** ile derlendiğinde temiz çıktı.
+
+```bash
+pip install nuitka
+python -m nuitka --standalone --enable-plugin=pyqt5 --windows-console-mode=disable --windows-icon-from-ico=icon.ico --include-data-files=icon.ico=icon.ico --output-filename=UHF --output-dir=out video_studio_player.py
+```
+
+Çıktı `out\video_studio_player.dist\` klasöründedir; `libmpv-2.dll`, `ffmpeg.exe` ve `ffprobe.exe`'yi oraya kopyalayın. İlk derlemede Nuitka Dependency Walker ve (gerekirse) bir C derleyicisi indirmek için izin ister, `Yes` denir. Notlar:
+
+- Nuitka'nın PyQt5 desteği eksik sayılıyor (thread/geri çağrı uyarısı verir). Derlemeden sonra videoyu açma, 🔗 ile canlı yayın, ● kayıt, 📷 ve 💾 dışa aktarmayı bir kez deneyin.
+- Hata görmek için geçici olarak `--windows-console-mode=disable` yerine `attach` kullanıp exe'yi cmd'den çalıştırın.
+- `--onefile` kullanmayın: her açılışta geçici klasöre açıldığı için antivirüsleri yeniden tetikleyebilir. Klasörü olduğu gibi dağıtın (zip) ya da bir kurulum programı kullanın.
+- Yine de bir motor işaretlerse VirusTotal bağlantısını ve SHA256'yı paylaşın; ilgili motora yanlış alarm bildirin. Kalıcı çözüm kod imzalamadır.
+
 ## Sorun giderme
 
 | Belirti | Çözüm |
@@ -107,6 +154,9 @@ Sesten metne motorunu exe'nin içine gömmek isterseniz temiz bir ortamda `faste
 | "Model kurulu değil" | Uyarıda yazan `ollama pull ...` komutunu çalıştırın. |
 | GPU kullanılamadı mesajı | İşlemciyle devam eder; GPU için CUDA DLL'lerini `exe` yanındaki `cuda` klasörüne koyun. |
 | Çeviri satırları eksik/tekrarlı | Program otomatik olarak daha küçük parçalarla yeniden dener; olmazsa satır satır çevirir. |
+| Canlı yayın açılıyor ama kayıt "403" ile başarısız | 🔗 penceresinde **Gelişmiş**'e Referer (yayının bulunduğu site) ve User-Agent yazın. |
+| Kayıt "404" ile başarısız | Link süresi dolmuş olabilir, taze bir link alın. |
+| ● "ffmpeg bulunamadı" | `winget install ffmpeg` ya da `ffmpeg.exe`'yi program klasörüne koyun. |
 
 ## Bilinen sınırlar
 
@@ -115,6 +165,7 @@ Sesten metne motorunu exe'nin içine gömmek isterseniz temiz bir ortamda `faste
 - whisper.cpp (`ggml`) modelleri bu programla **uyumlu değildir**; yalnızca CTranslate2 (faster-whisper) modelleri kullanılır.
 - `faster-distil-whisper` gibi distil modeller çoğunlukla yalnızca İngilizce içindir.
 - Çok büyük modeller (`large-v3`, TranslateGemma 27B) ciddi bellek/VRAM ister.
+- Kayıt, yayına ikinci bir bağlantı açar; bağlantı sayısını sınırlayan sunucularda oynatma ya da kayıt reddedilebilir. Kayıt, ● düğmesine basıldığı andan başlar (geriye dönük kayıt yoktur).
 
 ## Ek: bağımsız altyazı çevirici
 

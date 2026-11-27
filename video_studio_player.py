@@ -170,6 +170,8 @@ except Exception as _sync_err:  # pragma: no cover
 
 # ⇄ Karşılaştırma (A/B) modu: iki videoyu aynı karede, sol tık basılı = 2. video
 from compare_mode import CompareModeMixin  # noqa: E402
+# 🔗 canlı yayın (m3u8) açma + ● kayıt
+from live_stream import LiveStreamMixin  # noqa: E402
 
 # Windows dosya ilişkilendirmesiyle (bir video dosyasına çift tıklama) her
 # seferinde YENİ bir işlem başlar. Tek pencere kalması için bu isimde bir
@@ -1768,8 +1770,9 @@ class MusicIDWorker(QThread):
 # --------------------------------------------------------------------------- #
 #  Ana pencere: UHF-Player oynatma özellikleri + döndür/kırp/dışa aktar
 # --------------------------------------------------------------------------- #
-class VideoStudioPlayer(CompareModeMixin, QMainWindow):
+class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
     fullscreen_toggle_requested = pyqtSignal()
+    LS_FFMPEG = FFMPEG        # ● kayıt için ffmpeg yolu (live_stream.py)
 
     def __init__(self):
         super().__init__()
@@ -1827,6 +1830,7 @@ class VideoStudioPlayer(CompareModeMixin, QMainWindow):
         self._cursor_idle_timer.setInterval(100)
         self._cursor_idle_timer.timeout.connect(self._cursor_autohide_tick)
 
+        self._ls_init_state()
         self._cmp_init_state()
         self._build_ui()
         self.fs_controls = FullscreenControls(self, self.SEEK_RANGE)
@@ -1935,6 +1939,7 @@ class VideoStudioPlayer(CompareModeMixin, QMainWindow):
         top_bar.setContentsMargins(6, 0, 0, 0)
         top_bar.setSpacing(0)
         top_bar.addWidget(self.btn_open)
+        self._ls_build_top_buttons(top_bar)   # 🔗 link aç + ● kayıt
         top_bar.addStretch(1)
         top_bar.addWidget(self.btn_cmp)
         top_bar.addWidget(self.btn_ar_43)
@@ -2270,6 +2275,7 @@ class VideoStudioPlayer(CompareModeMixin, QMainWindow):
 
     def _connect_signals(self):
         self.btn_open.clicked.connect(self.open_dialog)
+        self._ls_connect_signals()
         self.btn_pin.toggled.connect(self._toggle_always_on_top)
         self.btn_cmp.toggled.connect(self._set_compare)
         self.btn_ar_43.toggled.connect(self._on_ar_43_toggled)
@@ -2329,7 +2335,7 @@ class VideoStudioPlayer(CompareModeMixin, QMainWindow):
     def _fit_buttons(self):
         """Sabit piksel genişlikli düğmeler, yazı tipi büyüdüğünde (Windows metin/DPI ölçeği)
         içeriği kesmesin: genişlik en az eskisi kadar, gerekirse içeriğe göre büyür."""
-        for b in (self.btn_open, self.play_btn, self.screenshot_btn, self.music_id_btn,
+        for b in (self.btn_open, self.btn_url, self.play_btn, self.screenshot_btn, self.music_id_btn,
                   self.btn_mono_l, self.btn_mono_r, self.subtitle_settings_btn,
                   self.asr_btn, self.tr_btn, self.sync_btn, self.model_btn, self.btn_export):
             base = b.minimumWidth()
@@ -2384,6 +2390,7 @@ class VideoStudioPlayer(CompareModeMixin, QMainWindow):
         self._dropped_srt = None
         self._sync_after_asr = False
         self.current_path = path
+        self._ls_clear_stream()   # ● artık eski canlı yayını kaydetmesin
         self.idle_logo.hide()
         self.native_w = self.native_h = None
         self.status_label.setText("")
@@ -3640,6 +3647,9 @@ class VideoStudioPlayer(CompareModeMixin, QMainWindow):
             self.film_end.update()
 
     def closeEvent(self, event):
+        if not self._ls_confirm_close():      # kayıt sürüyorsa sor
+            event.ignore()
+            return
         self._cmp_shutdown()
         self._cancel_live_workers(wait_ms=3000)
         self._cancel_thumb_workers()
