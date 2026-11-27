@@ -135,6 +135,11 @@ class LiveStreamMixin:
         self._rec_quiet = False
         self._rec_blink = False
         self._rec_url = None
+        # canlı yayın izleme: kopma/yeniden bağlanma takibi
+        self._ls_reloads = 0
+        self._ls_ok_since = None
+        self._ls_last_reload = 0.0
+        self._ls_last_msg = None
         self._rec_timer = QTimer(self)
         self._rec_timer.setInterval(1000)
         self._rec_timer.timeout.connect(self._ls_rec_tick)
@@ -251,6 +256,14 @@ class LiveStreamMixin:
         except Exception as e:
             print("Referer/User-Agent ayarlanamadı:", e)
 
+        self._ls_reloads = 0
+        self._ls_ok_since = None
+        self._ls_last_reload = 0.0
+        try:
+            # Tampon boşalıp dolarken sürekli dur-kalk yapmasın: dolunca 3 sn bekleyip devam et
+            self.player["cache-pause-wait"] = 3
+        except Exception:
+            pass
         try:
             self.player.command("loadfile", url, "replace")
             self.player.pause = False
@@ -269,6 +282,71 @@ class LiveStreamMixin:
         self.status_label.setText(
             "Yayın açılıyor… Kaydetmek için kırmızı ● düğmesine bas.")
         self.setFocus()
+
+    # ------------------------------------------------------------ canlı yayın izleme
+    def _ls_set_msg(self, text):
+        if self._ls_last_msg != text:
+            self._ls_last_msg = text
+            self.status_label.setText(text)
+
+    def _ls_clear_msg(self):
+        if self._ls_last_msg is not None:
+            if self.status_label.text() == self._ls_last_msg:
+                self.status_label.setText("")
+            self._ls_last_msg = None
+
+    def _ls_stream_tick(self):
+        """_update_ui'den 200 ms'de bir çağrılır.
+
+        Canlı yayın açıkken True döner; bu durumda dosyalara özgü
+        "bitince başa sar ve DURAKLAT" mantığı uygulanmaz. (Canlı yayında
+        mpv sunucudan gelen liste bir an gecikince 'dosya sonu'na düşebilir;
+        eskiden bu, oynatıcıyı kendiliğinden duraklatıyordu.) Bunun yerine
+        yayına otomatik olarak yeniden bağlanılır.
+        """
+        if not self._stream_url:
+            return False
+        now = time.monotonic()
+        try:
+            eof = bool(self.player.eof_reached)
+            buffering = bool(self.player.paused_for_cache)
+        except Exception:
+            return True
+
+        if eof:
+            self._ls_ok_since = None
+            if now - self._ls_last_reload < 3:
+                return True
+            if self._ls_reloads >= 5:
+                # Art arda 5 denemede de oynamadı: yayın bitmiş ya da erişilemiyor
+                try:
+                    if not self.player.pause:
+                        self.player.pause = True
+                except Exception:
+                    pass
+                self._ls_set_msg("Yayın sona erdi ya da bağlantı kurulamıyor. "
+                                 "Tekrar denemek için 🔗 ile linki yeniden aç.")
+                return True
+            self._ls_reloads += 1
+            self._ls_last_reload = now
+            self._ls_set_msg(f"Yayın kesildi, yeniden bağlanılıyor… ({self._ls_reloads}/5)")
+            try:
+                self.player.command("loadfile", self._stream_url, "replace")
+                self.player.pause = False
+            except Exception:
+                pass
+            return True
+
+        # Yayın akıyor
+        if self._ls_ok_since is None:
+            self._ls_ok_since = now
+        elif now - self._ls_ok_since > 15:
+            self._ls_reloads = 0
+        if buffering:
+            self._ls_set_msg("Tampon dolduruluyor…")
+        else:
+            self._ls_clear_msg()
+        return True
 
     def _ls_clear_stream(self):
         """Yerel bir dosya açılınca ● artık o eski yayını kaydetmesin."""

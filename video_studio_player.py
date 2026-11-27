@@ -3121,7 +3121,9 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         # Video sona erdiğinde (keep_open nedeniyle mpv orada duraklıyor)
         # son karede takılı kalmak yerine başa sar ve duraklat.
         try:
-            if self.player.eof_reached:
+            if self._ls_stream_tick():
+                pass    # canlı yayın: kendi mantığı (yeniden bağlan), başa sarıp duraklatma YOK
+            elif self.player.eof_reached:
                 self.player.command("seek", 0, "absolute")
                 self.player.pause = True
         except Exception:
