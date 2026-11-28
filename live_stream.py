@@ -16,11 +16,15 @@ açar). Oynatıcıyı kapatırsan önce kaydı durdurup durdurmayacağını sora
 """
 
 import os
+import re
+import threading
 import time
+import urllib.request
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 
-from PyQt5.QtCore import Qt, QTimer, QProcess, QSettings, QStandardPaths, QUrl
+from PyQt5.QtCore import (Qt, QTimer, QProcess, QSettings, QStandardPaths, QUrl,
+                          QObject, pyqtSignal)
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
@@ -117,6 +121,259 @@ class StreamUrlDialog(QDialog):
                 self.ua_edit.text().strip())
 
 
+
+# ----------------------------------------------------------------------------
+#  Yerleşik HLS kayıt indirici
+#  ffmpeg bir segment 404 verince kaydı bitiriyordu. Bu indirici aynı segmenti
+#  playlist penceresinden düşene kadar (en fazla SEG_RETRY_SECONDS) tekrar dener;
+#  yine de gelmezse o segment "eksik" sayılır ve kayıt YENİ PARÇAYA geçer
+#  (kopukluk noktası dosya sınırı olur). Segmentler olduğu gibi (.ts) yazılır,
+#  yeniden kodlama yoktur. En yüksek bant genişlikli variant seçilir (1440p).
+# ----------------------------------------------------------------------------
+NO_DATA_LIMIT = 120.0      # bu kadar sn hiç segment alınamazsa "yayın kesildi"
+SEG_RETRY_SECONDS = 30.0   # tek bir segment için en fazla bu kadar sn tekrar dene
+
+
+class _HlsDead(Exception):
+    pass
+
+
+class _HlsUnsupported(Exception):
+    pass
+
+
+class HlsRecorder(QObject):
+    part_started = pyqtSignal(str)       # yeni parça dosyası açıldı
+    gap = pyqtSignal(int)                # alınamayan segment numarası
+    done = pyqtSignal(str, str)          # (neden, ayrıntı)
+
+    def __init__(self, url, out_dir, base, ua="", referer="", parent=None):
+        super().__init__(parent)
+        self.url = url
+        self.out_dir = out_dir
+        self.base = base
+        self.headers = {"User-Agent": ua or "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        if referer:
+            self.headers["Referer"] = referer
+        self.total_bytes = 0
+        self.parts = []          # [[yol, bayt], ...]
+        self.gaps = []           # [(segment_no, kayıtın_kaçıncı_sn'si), ...]
+        self._stop = threading.Event()
+        self._fh = None
+        self._cur = None
+        self._t0 = time.monotonic()
+        self._last_ok = time.monotonic()
+        self._last_err = ""
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    # ---- dış arayüz
+    def start(self):
+        self._t0 = self._last_ok = time.monotonic()
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+
+    def join(self, timeout=None):
+        self._thread.join(timeout)
+
+    # ---- ağ
+    def _get(self, url, timeout=15.0, abortable=False):
+        req = urllib.request.Request(url, headers=self.headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            buf = bytearray()
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if abortable and self._stop.is_set():
+                    return None
+            return bytes(buf)
+
+    def _resolve(self):
+        """Master playlist ise en yüksek BANDWIDTH'li variant'ın linkini döndürür."""
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                text = self._get(self.url, 10).decode("utf-8", "replace")
+                break
+            except Exception as e:
+                self._last_err = str(e)
+                if self._stop.is_set() or time.monotonic() > deadline:
+                    raise _HlsDead(self._last_err)
+                self._stop.wait(2.0)
+        if "#EXT-X-STREAM-INF" not in text:
+            return self.url
+        lines = [l.strip() for l in text.splitlines()]
+        best_bw, best_uri = -1, None
+        for i, ln in enumerate(lines):
+            if not ln.startswith("#EXT-X-STREAM-INF:"):
+                continue
+            m = re.search(r"[:,]BANDWIDTH=(\d+)", ln)
+            bw = int(m.group(1)) if m else 0
+            uri = None
+            for nxt in lines[i + 1:]:
+                if nxt and not nxt.startswith("#"):
+                    uri = nxt
+                    break
+            if uri and bw > best_bw:
+                best_bw, best_uri = bw, uri
+        return urljoin(self.url, best_uri) if best_uri else self.url
+
+    def _playlist(self, media_url):
+        """(segmentler, bitti_mi, hedef_süre) ya da hata olursa None."""
+        try:
+            text = self._get(media_url, 10).decode("utf-8", "replace")
+        except Exception as e:
+            self._last_err = str(e)
+            return None
+        if not text.lstrip().startswith("#EXTM3U"):
+            self._last_err = "geçersiz playlist"
+            return None
+        segs, seq, target, ended = [], 0, 6.0, False
+        for raw in text.splitlines():
+            ln = raw.strip()
+            if not ln:
+                continue
+            if ln.startswith("#"):
+                if ln.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                    try:
+                        seq = int(ln.split(":", 1)[1])
+                    except ValueError:
+                        pass
+                elif ln.startswith("#EXT-X-TARGETDURATION:"):
+                    try:
+                        target = float(ln.split(":", 1)[1])
+                    except ValueError:
+                        pass
+                elif ln.startswith("#EXT-X-ENDLIST"):
+                    ended = True
+                elif ln.startswith("#EXT-X-KEY:") and "METHOD=NONE" not in ln.upper():
+                    raise _HlsUnsupported("Yayın şifreli (#EXT-X-KEY).")
+                elif ln.startswith("#EXT-X-MAP:"):
+                    raise _HlsUnsupported("Yayın fMP4 segmentli (yalnız .ts destekleniyor).")
+                continue
+            segs.append((seq, urljoin(media_url, ln)))
+            seq += 1
+        return segs, ended, target
+
+    def _download(self, seq, uri, media_url):
+        """Segment baytları; vazgeçilirse (pencereden düştü / süre doldu) None."""
+        t_start = time.monotonic()
+        while not self._stop.is_set():
+            try:
+                data = self._get(uri, 15.0, abortable=True)
+                if data is None:
+                    return None            # kullanıcı durdurdu
+                if data:
+                    return data
+                self._last_err = "boş segment"
+            except Exception as e:
+                self._last_err = str(e)
+            now = time.monotonic()
+            if now - self._last_ok > NO_DATA_LIMIT:
+                raise _HlsDead(self._last_err)
+            if now - t_start > SEG_RETRY_SECONDS:
+                return None
+            self._stop.wait(1.5)
+            pl = self._playlist(media_url)
+            if pl and pl[0] and seq < pl[0][0][0]:
+                return None                # segment playlist penceresinden düştü
+        return None
+
+    # ---- dosya
+    def _write(self, data):
+        if self._fh is None:
+            n = len(self.parts) + 1
+            path = os.path.join(self.out_dir, f"{self.base}_p{n:03d}.ts")
+            try:
+                self._fh = open(path, "wb")
+            except OSError as e:
+                raise RuntimeError(f"Dosya açılamadı: {e}")
+            self._cur = [path, 0]
+            self.parts.append(self._cur)
+            self.part_started.emit(path)
+        try:
+            self._fh.write(data)
+            self._fh.flush()
+        except OSError as e:
+            raise RuntimeError(f"Dosya yazılamadı: {e}")
+        self._cur[1] += len(data)
+        self.total_bytes += len(data)
+
+    def _close_part(self):
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+
+    def _mark_gap(self, seq):
+        self.gaps.append((seq, time.monotonic() - self._t0))
+        self._close_part()                 # sonraki veri YENİ parçaya yazılır
+        self.gap.emit(seq)
+
+    # ---- ana döngü
+    def _loop(self, media_url):
+        next_seq = None
+        while not self._stop.is_set():
+            pl = self._playlist(media_url)
+            if pl is None:
+                if time.monotonic() - self._last_ok > NO_DATA_LIMIT:
+                    raise _HlsDead(self._last_err)
+                self._stop.wait(2.0)
+                continue
+            segs, ended, target = pl
+            if not segs:
+                self._stop.wait(2.0)
+                continue
+            first, last = segs[0][0], segs[-1][0]
+            if next_seq is None:
+                next_seq = max(first, last - 2)     # canlı uçtan ~3 segment geriden başla
+            if next_seq < first:                    # pencere ilerledi: aradakiler kayıp
+                for sq in range(next_seq, first):
+                    self._mark_gap(sq)
+                next_seq = first
+            todo = [x for x in segs if x[0] >= next_seq]
+            if not todo:
+                if ended:
+                    return
+                if time.monotonic() - self._last_ok > NO_DATA_LIMIT:
+                    raise _HlsDead("Yeni segment gelmiyor.")
+                self._stop.wait(max(1.0, target / 2))
+                continue
+            for seq, uri in todo:
+                if self._stop.is_set():
+                    break
+                data = self._download(seq, uri, media_url)
+                if data is None:
+                    if self._stop.is_set():
+                        break
+                    self._mark_gap(seq)
+                else:
+                    self._write(data)
+                    self._last_ok = time.monotonic()
+                next_seq = seq + 1
+
+    def _run(self):
+        reason, detail = "durduruldu", ""
+        try:
+            media_url = self._resolve()
+            self._loop(media_url)
+            if not self._stop.is_set():
+                reason = "bitti"
+        except _HlsDead as e:
+            reason, detail = "kesildi", str(e)
+        except _HlsUnsupported as e:
+            reason, detail = "desteklenmiyor", str(e)
+        except Exception as e:
+            reason, detail = "hata", str(e) or repr(e)
+        self._close_part()
+        self.done.emit(reason, detail)
+
+
 class LiveStreamMixin:
     LS_FFMPEG = "ffmpeg"     # ana dosya gerçek yolu atar
 
@@ -135,6 +392,11 @@ class LiveStreamMixin:
         self._rec_quiet = False
         self._rec_blink = False
         self._rec_url = None
+        self._rec_fh = None
+        self._rec_t0 = 0.0
+        self._rec_dl = None            # yerleşik HLS indirici (HlsRecorder)
+        self._rec_prev_bytes = 0
+        self._rec_restarts = 0
         # canlı yayın izleme: kopma/yeniden bağlanma takibi
         self._ls_reloads = 0
         self._ls_ok_since = None
@@ -364,8 +626,19 @@ class LiveStreamMixin:
         f = self._ls_settings().value("rec/fmt", "ts", type=str)
         return f if f in LS_FORMATS else "ts"
 
+    def _ls_rec_append(self):
+        """True: kesilince aynı .ts dosyasına ekle. False (varsayılan): yeni parça aç."""
+        return self._ls_settings().value("rec/append", False, type=bool)
+
+    def _ls_rec_engine_dl(self):
+        """True (varsayılan): yerleşik indirici. False: ffmpeg. Yalnız .ts için geçerli."""
+        return self._ls_settings().value("rec/dl", True, type=bool)
+
+    def _ls_recording(self):
+        return self._rec_proc is not None or self._rec_dl is not None
+
     def toggle_record(self):
-        if self._rec_proc is not None:
+        if self._ls_recording():
             self.stop_record()
             return
         if not self._stream_url:
@@ -385,8 +658,22 @@ class LiveStreamMixin:
             QMessageBox.warning(self, "Klasör hatası", str(e))
             return
 
-        path = os.path.join(out_dir, f"canli_{datetime.now():%Y%m%d_%H%M%S}.{self._ls_rec_fmt()}")
-        args = ["-hide_banner", "-loglevel", "info", "-nostats", "-y",
+        fmt = self._ls_rec_fmt()
+        if fmt == "ts" and self._ls_rec_engine_dl():
+            self._start_record_dl(out_dir, keep_restarts)
+            return
+        # .ts biçiminde kesilme olursa AYNI dosyaya eklenir (tek parça). Diğer
+        # biçimlerde (mkv/mp4) dosyaya eklenemediği için yeni parça açılır.
+        use_pipe = (fmt == "ts" and self._ls_rec_append())
+        append = bool(keep_restarts and use_pipe and getattr(self, "_rec_path", None)
+                      and self._rec_path.endswith(".ts") and os.path.exists(self._rec_path))
+        if append:
+            path = self._rec_path
+        else:
+            path = os.path.join(out_dir, f"canli_{datetime.now():%Y%m%d_%H%M%S}.{fmt}")
+            if not keep_restarts:
+                self._rec_t0 = time.monotonic()
+        args = ["-hide_banner", "-loglevel", "warning", "-nostats", "-y",
                 "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
         if self._stream_ua:
             args += ["-user_agent", self._stream_ua]
@@ -394,18 +681,35 @@ class LiveStreamMixin:
             args += ["-referer", self._stream_referer]
         # HLS (m3u8) için dayanıklılık: tek bir segment hatası ya da kısa süreli
         # liste yenileme sorunu kaydı bitirmesin.
-        args += ["-max_reload", "100", "-seg_max_retry", "10",
+        args += ["-max_reload", "1000", "-m3u8_hold_counters", "1000",
+                 "-seg_max_retry", "30", "-http_persistent", "0",
+                 "-rw_timeout", "20000000",
                  "-reconnect_on_network_error", "1",
                  "-reconnect_on_http_error", "4xx,5xx",
+                 "-reconnect_at_eof", "1",
                  "-fflags", "+genpts+discardcorrupt"]
-        args += ["-i", url, "-c", "copy", path]
+        if use_pipe:
+            # Çıktıyı stdout'a ver, dosyaya biz yazalım (kesilince eklemek için).
+            # -copyts: yayının kendi zaman damgaları korunur, parçalar kesintisiz birleşir.
+            args += ["-i", url, "-c", "copy", "-copyts", "-f", "mpegts", "pipe:1"]
+            try:
+                self._rec_fh = open(path, "ab" if append else "wb", buffering=0)
+            except OSError as e:
+                QMessageBox.warning(self, "Dosya hatası", str(e))
+                return
+        else:
+            args += ["-i", url, "-c", "copy", path]
+            self._rec_fh = None
 
         proc = QProcess()
-        proc.setProcessChannelMode(QProcess.MergedChannels)
-        proc.readyRead.connect(self._ls_rec_read)
+        proc.setProcessChannelMode(QProcess.SeparateChannels)
+        proc.readyReadStandardError.connect(self._ls_rec_read)
+        proc.readyReadStandardOutput.connect(self._ls_rec_out)
         proc.finished.connect(self._ls_rec_finished)
         proc.start(self.LS_FFMPEG, args)
         if not proc.waitForStarted(4000):
+            if self._rec_fh:
+                self._rec_fh.close(); self._rec_fh = None
             QMessageBox.critical(
                 self, "ffmpeg bulunamadı",
                 "ffmpeg başlatılamadı.\n\nKurulum: komut satırına  winget install ffmpeg  yaz "
@@ -426,10 +730,103 @@ class LiveStreamMixin:
         self.status_label.setText(f"Kayıt başladı: {path}")
 
     def _ls_resume_record(self):
-        if self._rec_proc is None and self._stream_url and not self._rec_stopping:
+        if not self._ls_recording() and self._stream_url and not self._rec_stopping:
             self.start_record(keep_restarts=True)
 
+    # ---- yerleşik indirici ile kayıt
+    def _start_record_dl(self, out_dir, keep_restarts=False):
+        base = f"canli_{datetime.now():%Y%m%d_%H%M%S}"
+        rec = HlsRecorder(self._stream_url, out_dir, base,
+                          self._stream_ua, self._stream_referer, self)
+        rec.part_started.connect(self._ls_dl_part)
+        rec.gap.connect(self._ls_dl_gap)
+        rec.done.connect(self._ls_dl_done)
+        self._rec_dl = rec
+        self._rec_path = None
+        self._rec_url = self._stream_url
+        self._rec_started = time.monotonic()
+        if not keep_restarts:
+            self._rec_t0 = self._rec_started
+            self._rec_prev_bytes = 0
+        self._rec_stopping = False
+        self._rec_quiet = False
+        self._rec_blink = True
+        self._ls_style_rec(True, True)
+        self.lbl_rec.setText("00:00:00 · 0 B")
+        self._rec_timer.start()
+        self.status_label.setText("Kayıt başladı (yerleşik indirici, en yüksek kalite)…")
+        rec.start()
+
+    def _ls_dl_part(self, path):
+        self._rec_path = path
+        self.status_label.setText(f"Kayıt: {path}")
+
+    def _ls_dl_gap(self, seq):
+        print(f"[kayıt] segment {seq} alınamadı -> yeni parça")
+        self.status_label.setText(f"⚠ Segment {seq} alınamadı, yeni parçaya geçiliyor…")
+
+    def _ls_dl_done(self, reason, detail):
+        rec = self._rec_dl
+        if rec is None:
+            return
+        self._rec_dl = None
+        self._rec_timer.stop()
+        self._ls_style_rec(False)
+        self.lbl_rec.setText("")
+        quiet = self._rec_quiet
+        stopped_by_user = self._rec_stopping
+        self._rec_stopping = False
+        elapsed = time.monotonic() - self._rec_t0
+        total = self._rec_prev_bytes + rec.total_bytes
+        self._rec_prev_bytes = total
+
+        if rec.total_bytes == 0:
+            # Bu oturumda hiç veri gelmedi. Kesinti sonrası devam denemesiyse sessizce tekrar dene.
+            if (reason == "kesildi" and not stopped_by_user and not quiet
+                    and self._rec_restarts > 0 and self._rec_restarts < 20):
+                self._rec_restarts += 1
+                self.status_label.setText(f"Yayın bekleniyor… ({self._rec_restarts})")
+                QTimer.singleShot(2000, self._ls_resume_record)
+                return
+            if total == 0:
+                self.status_label.setText("Kayıt başarısız (hiç veri alınamadı).")
+                if quiet:
+                    return
+                hint = ""
+                if "403" in detail or "401" in detail:
+                    hint = ("\n\nİpucu: 🔗 penceresinde 'Gelişmiş' bölümüne Referer "
+                            "(yayının bulunduğu site adresi) ve User-Agent yaz.")
+                elif reason == "desteklenmiyor":
+                    hint = ("\n\nİpucu: Sağ tık menüsünden 'Yerleşik indirici' seçeneğini "
+                            "kapatıp ffmpeg yöntemini kullan.")
+                QMessageBox.warning(self, "Kayıt başarısız",
+                                    "Hiç veri kaydedilemedi.\n\n" + (detail or reason) + hint)
+                return
+
+        n_parts = len(rec.parts)
+        note = f"  · {n_parts} parça, {len(rec.gaps)} eksik segment"
+        if reason == "kesildi" and not stopped_by_user and not quiet:
+            note += "  (yayın kesildi)"
+            if self._rec_restarts < 20:
+                self._rec_restarts += 1
+                note += f" → yayın bekleniyor ({self._rec_restarts})"
+                QTimer.singleShot(2000, self._ls_resume_record)
+        elif reason in ("hata", "desteklenmiyor") and detail:
+            note += f"  [{detail}]"
+        elif reason == "bitti":
+            note += "  (yayın sona erdi)"
+        last = rec.parts[-1][0] if rec.parts else ""
+        self.status_label.setText(
+            f"✓ Kayıt kaydedildi: {last}  [{_fmt_hms(elapsed)} · {_fmt_size(total)}]{note}")
+
     def stop_record(self):
+        if self._rec_dl is not None:
+            if self._rec_stopping:
+                return
+            self._rec_stopping = True
+            self.lbl_rec.setText("Kayıt kapatılıyor…")
+            self._rec_dl.stop()
+            return
         proc = self._rec_proc
         if proc is None or self._rec_stopping:
             return
@@ -453,25 +850,52 @@ class LiveStreamMixin:
         proc = self._rec_proc
         if proc is None:
             return
-        data = bytes(proc.readAll()).decode("utf-8", errors="replace")
+        data = bytes(proc.readAllStandardError()).decode("utf-8", errors="replace")
         self._rec_log = (self._rec_log + data)[-4000:]
 
+
+    def _ls_rec_out(self):
+        proc = self._rec_proc
+        if proc is None:
+            return
+        chunk = bytes(proc.readAllStandardOutput())
+        fh = getattr(self, "_rec_fh", None)
+        if fh and chunk:
+            try:
+                fh.write(chunk)
+            except OSError:
+                pass
+
     def _ls_rec_tick(self):
-        if self._rec_proc is None or self._rec_stopping:
+        if (self._rec_proc is None and self._rec_dl is None) or self._rec_stopping:
             return
         size = 0
-        try:
-            size = os.path.getsize(self._rec_path)
-        except OSError:
-            pass
-        elapsed = time.monotonic() - self._rec_started
+        if self._rec_dl is not None:
+            size = self._rec_prev_bytes + self._rec_dl.total_bytes
+        else:
+            try:
+                size = os.path.getsize(self._rec_path)
+            except OSError:
+                pass
+        elapsed = time.monotonic() - getattr(self, "_rec_t0", self._rec_started)
         self.lbl_rec.setText(f"{_fmt_hms(elapsed)} · {_fmt_size(size)}")
         self._rec_blink = not self._rec_blink
         self._ls_style_rec(True, self._rec_blink)
 
     def _ls_rec_finished(self, code, status):
         path = self._rec_path
-        elapsed = time.monotonic() - self._rec_started
+        elapsed = time.monotonic() - getattr(self, "_rec_t0", self._rec_started)
+        try:
+            self._ls_rec_out()
+        except Exception:
+            pass
+        fh = getattr(self, "_rec_fh", None)
+        if fh:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            self._rec_fh = None
         self._rec_proc = None
         self._rec_timer.stop()
         self._ls_style_rec(False)
@@ -510,7 +934,11 @@ class LiveStreamMixin:
             print("[kayıt] ffmpeg beklenmedik bitti, çıkış kodu:", code, "|", self._rec_log[-1500:])
             if getattr(self, "_rec_restarts", 0) < 20:
                 self._rec_restarts = getattr(self, "_rec_restarts", 0) + 1
-                note += f"  → yeni parça başlatılıyor ({self._rec_restarts})"
+                last = [l for l in self._rec_log.strip().splitlines() if l.strip()]
+                reason = last[-1][:120] if last else "mesaj yok"
+                mode_txt = ("aynı dosyaya devam" if (self._ls_rec_append() and self._ls_rec_fmt() == "ts")
+                            else "yeni parça")
+                note += f"  [kod {code}: {reason}]  → {mode_txt} ({self._rec_restarts})"
                 QTimer.singleShot(2000, self._ls_resume_record)
         self.status_label.setText(
             f"✓ Kayıt kaydedildi: {path}  [{_fmt_hms(elapsed)} · {_fmt_size(size)}]{note}")
@@ -535,6 +963,15 @@ class LiveStreamMixin:
             grp.addAction(a)
             fmt_actions[a] = f
 
+        m.addSeparator()
+        a_dl = m.addAction("Yerleşik indirici (eksik segmenti tekrar dener, yalnız .ts)")
+        a_dl.setCheckable(True)
+        a_dl.setChecked(self._ls_rec_engine_dl())
+        a_app = m.addAction("[ffmpeg yöntemi] Kesilince aynı .ts dosyasına ekle")
+        a_app.setCheckable(True)
+        a_app.setChecked(self._ls_rec_append())
+        a_app.setToolTip("Kapalı: kesilince yeni dosya açılır, kesilme yeri belli olur.")
+
         chosen = m.exec_(self.btn_rec.mapToGlobal(pos))
         if chosen is None:
             return
@@ -546,12 +983,16 @@ class LiveStreamMixin:
             d = self._ls_rec_dir()
             os.makedirs(d, exist_ok=True)
             QDesktopServices.openUrl(QUrl.fromLocalFile(d))
+        elif chosen is a_dl:
+            s.setValue("rec/dl", a_dl.isChecked())
+        elif chosen is a_app:
+            s.setValue("rec/append", a_app.isChecked())
         elif chosen in fmt_actions:
             s.setValue("rec/fmt", fmt_actions[chosen])
 
     # ------------------------------------------------------------ kapanış
     def _ls_confirm_close(self):
-        if self._rec_proc is None:
+        if not self._ls_recording():
             return True
         r = QMessageBox.question(
             self, "Kayıt sürüyor", "Kayıt devam ediyor. Durdurup çıkılsın mı?",
@@ -562,6 +1003,14 @@ class LiveStreamMixin:
         return True
 
     def _ls_shutdown(self):
+        dl = self._rec_dl
+        if dl is not None:
+            self._rec_quiet = True
+            self._rec_timer.stop()
+            dl.stop()
+            dl.join(10)
+            self._rec_dl = None
+            return
         proc = self._rec_proc
         if proc is None:
             return
@@ -575,3 +1024,10 @@ class LiveStreamMixin:
         if not proc.waitForFinished(8000):
             proc.kill()
             proc.waitForFinished(2000)
+        try:
+            self._ls_rec_out()
+            if getattr(self, "_rec_fh", None):
+                self._rec_fh.close()
+                self._rec_fh = None
+        except Exception:
+            pass
