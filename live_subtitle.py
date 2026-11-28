@@ -158,7 +158,9 @@ def _app_dir(kind):
 
 DEFAULT_CONFIG = {"whisper_model": None, "translate_model": TRANSLATE_MODEL, "custom_whisper_dirs": [],
                   "xxl_exe": None, "favorite_langs": ["tr", "en"], "last_target": None,
-                  "sync_fill_missing": True}   # 🔄 Senkronla: altyazıda olmayan ek sahneleri referanstan ekle
+                  "sync_fill_missing": True,
+                  "auto_split": True,          # 🌐 çeviri sonrası uzun satırları otomatik böl
+                  "max_line": 42}   # 🔄 Senkronla: altyazıda olmayan ek sahneleri referanstan ekle
 
 
 def config_path():
@@ -596,6 +598,216 @@ def split_text(tr, lens):
     return [" ".join(words[bounds[i]:bounds[i + 1]]) for i in range(k)]
 
 
+
+# ============================================ çeviri sonrası otomatik satır bölme
+# Çevrilmiş altyazıda uzun satırları okunur hale getirir:
+#   * metin tek satıra sığıyorsa dokunmaz,
+#   * 2 satıra sığıyorsa dengeli şekilde böler (virgül/noktalama sonrası tercih edilir),
+#   * 2 satıra da sığmıyorsa altyazıyı birden fazla satıra (cue) ayırır ve süreyi
+#     karakter oranına göre paylaştırır.
+REFLOW_MAX_LINE = 42                                   # satır başına en fazla karakter
+REFLOW_LINE_BY_LANG = {"zh": 18, "ja": 18, "ko": 22}   # geniş yazılı diller için daha kısa
+NOSPACE_LANGS = ("zh", "ja", "th", "my", "km")         # kelimeler boşlukla ayrılmayan diller
+REFLOW_MIN_DUR = 1.0                                   # bir parçaya düşen en az süre (sn)
+_TAG_RE = re.compile(r"</?[ibu]>", re.I)
+_SENT_P = ".!?…。！？"
+_CLAUSE_P = ",;:—–，、；：" 
+_TRAIL = "\"”»')]’"
+_BONUS = {"line": (0, 60, 90), "chunk": (0, 200, 500)}   # virgül / cümle sonu ödülü
+
+
+def _vlen(s):
+    return len(_TAG_RE.sub("", s))
+
+
+def _end_kind(tok):
+    """0: düz kelime, 1: virgül vb. ile biten, 2: cümle sonu ile biten."""
+    t = _TAG_RE.sub("", tok).rstrip(_TRAIL)
+    if t and t[-1] in _SENT_P:
+        return 2
+    if t and t[-1] in _CLAUSE_P:
+        return 1
+    return 0
+
+
+def _seglen_fn(toks, gap):
+    pre = [0]
+    for t in toks:
+        pre.append(pre[-1] + _vlen(t) + gap)
+    return lambda i, j: pre[j] - pre[i] - gap
+
+
+def _count_lines(toks, i, j, gap, max_line):
+    n, cur = 1, 0
+    for t in toks[i:j]:
+        w = _vlen(t)
+        if cur and cur + gap + w > max_line:
+            n, cur = n + 1, w
+        else:
+            cur = cur + (gap if cur else 0) + w
+    return n
+
+
+def _partition(toks, k, fits, seglen, bonus, short_pen):
+    """toks'u TAM k ardışık parçaya böler. fits(i, j) her parça için doğru olmalı.
+    Maliyet: parça uzunluğunun ideale uzaklığının karesi - noktalama ödülü.
+    Mümkün değilse None, olursa [(i, j), ...] döner."""
+    n = len(toks)
+    if k < 1 or k > n:
+        return None
+    INF = float("inf")
+    ideal = seglen(0, n) / k
+    best = [[INF] * (n + 1) for _ in range(k + 1)]
+    back = [[0] * (n + 1) for _ in range(k + 1)]
+    best[0][0] = 0.0
+    for p in range(1, k + 1):
+        for j in range(p, n + 1):
+            kind = _end_kind(toks[j - 1])
+            for i in range(j - 1, p - 2, -1):
+                if j - i > 1 and not fits(i, j):
+                    break
+                if best[p - 1][i] == INF:
+                    continue
+                c = best[p - 1][i] + (seglen(i, j) - ideal) ** 2
+                if j < n:
+                    c -= bonus[kind]
+                    if kind == 0 and short_pen and _vlen(toks[j - 1]) <= 2:
+                        c += short_pen          # satır sonunda "bir", "ve", "o" gibi kısa kelime kalmasın
+                if c < best[p][j]:
+                    best[p][j], back[p][j] = c, i
+    if best[k][n] == INF:
+        return None
+    segs, j = [], n
+    for p in range(k, 0, -1):
+        i = back[p][j]
+        segs.append((i, j))
+        j = i
+    return segs[::-1]
+
+
+def _tokens(text, nospace):
+    if nospace:
+        return [ch for ch in text if not ch.isspace()], ""
+    return text.split(), " "
+
+
+def _break_lines(toks, joiner, max_line):
+    """Tek bir parçayı olabilecek en az sayıda, birbirine yakın uzunlukta satıra böler."""
+    gap = len(joiner)
+    seglen = _seglen_fn(toks, gap)
+    n_min = _count_lines(toks, 0, len(toks), gap, max_line)
+    if n_min == 1:
+        return joiner.join(toks)
+    fits = lambda i, j: seglen(i, j) <= max_line
+    for k in range(n_min, n_min + 3):
+        segs = _partition(toks, k, fits, seglen, _BONUS["line"], 40 if joiner else 0)
+        if segs:
+            return "\n".join(joiner.join(toks[i:j]) for i, j in segs)
+    return joiner.join(toks)
+
+
+def _balance_tags(chunks):
+    """Parçalara ayrılan metinde <i>/<b>/<u> etiketlerini her parçada kapatıp yeniden açar."""
+    out, opened = [], []
+    for c in chunks:
+        pre = "".join(f"<{t}>" for t in opened)
+        for m in re.finditer(r"<(/?)([ibu])>", c, re.I):
+            t = m.group(2).lower()
+            if m.group(1):
+                if t in opened:
+                    opened.remove(t)
+            else:
+                opened.append(t)
+        post = "".join(f"</{t}>" for t in reversed(opened))
+        out.append(pre + c + post)
+    return out
+
+
+def reflow_text(text, max_line=REFLOW_MAX_LINE, max_lines=2, nospace=False, max_chunks=None):
+    """Metni parça listesine çevirir; her parça '\\n' ile satırlara bölünmüş olur (<=max_lines).
+    Tek parça dönerse altyazı bölünmemiştir, birden fazlaysa ayrı altyazılara yazılmalıdır."""
+    toks, joiner = _tokens(text, nospace)
+    if not toks:
+        return [text]
+    gap = len(joiner)
+    n = len(toks)
+    n_lines = _count_lines(toks, 0, n, gap, max_line)
+    if n_lines <= max_lines:
+        return [_break_lines(toks, joiner, max_line)]
+    k = -(-n_lines // max_lines)
+    if max_chunks:
+        k = max(1, min(k, max_chunks))
+    seglen = _seglen_fn(toks, gap)
+    segs = None
+    for ml in range(max_lines, 10):               # süre yetmiyorsa parça başına satır sayısı artar
+        fits = lambda i, j, ml=ml: _count_lines(toks, i, j, gap, max_line) <= ml
+        segs = _partition(toks, k, fits, seglen, _BONUS["chunk"], 40 if joiner else 0)
+        if segs:
+            break
+    if not segs:
+        return [_break_lines(toks, joiner, max_line)]
+    chunks = _balance_tags([joiner.join(toks[i:j]) for i, j in segs])
+    return [_break_lines(_tokens(c, nospace)[0], joiner, max_line) for c in chunks]
+
+
+def reflow_cue(start, end, text, max_line=REFLOW_MAX_LINE, max_lines=2, nospace=False,
+               min_dur=REFLOW_MIN_DUR):
+    """Tek bir altyazıyı gerekirse bölünmüş altyazılara çevirir: [{start, end, text}, ...]."""
+    keep = [{"start": start, "end": end, "text": text}]
+    if re.search(r"<font|\{\\", text, re.I):          # karmaşık biçim: dokunma
+        return keep
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    if not lines:
+        return keep
+    if len(lines) <= max_lines and all(_vlen(l) <= max_line for l in lines):
+        return keep                                    # zaten okunabilir (elle bölünmüş olabilir)
+    dur = max(0.0, end - start)
+    max_chunks = max(1, int(dur // min_dur))
+
+    dialog = len(lines) >= 2 and sum(1 for l in lines if l.startswith(DASHES)) >= 2
+    if dialog:                                         # her konuşmacı satırı kendi başına bölünür
+        segs = []
+        for l in lines:
+            if l.startswith(DASHES) or not segs:
+                segs.append(l)
+            else:
+                segs[-1] += " " + l
+        parts = [reflow_text(sg, max_line, max_lines, nospace) for sg in segs]
+        if all(len(p) == 1 for p in parts) and sum(p[0].count("\n") + 1 for p in parts) <= max_lines:
+            return [{"start": start, "end": end, "text": "\n".join(p[0] for p in parts)}]
+        chunks = [c for p in parts for c in p]
+    else:
+        chunks = reflow_text(" ".join(lines), max_line, max_lines, nospace, max_chunks)
+
+    if len(chunks) == 1:
+        return [{"start": start, "end": end, "text": chunks[0]}]
+    tot = sum(_vlen(c) for c in chunks) or 1
+    out, acc = [], 0
+    for c in chunks:
+        a = start + dur * acc / tot
+        acc += _vlen(c)
+        out.append({"start": a, "end": start + dur * acc / tot, "text": c})
+    return out
+
+
+def reflow_cues(cues, text_of=None, lang=TARGET_LANG, max_line=None):
+    """Altyazı listesine reflow_cue uygular. text_of(cue) metni verir (None -> satır atlanır)."""
+    base = (lang or "").split("-")[0].lower()
+    ml = max_line or REFLOW_LINE_BY_LANG.get(base, REFLOW_MAX_LINE)
+    out = []
+    for c in cues:
+        txt = text_of(c) if text_of else c["text"]
+        if txt is None:
+            continue
+        out.extend(reflow_cue(c["start"], c["end"], txt, ml, nospace=base in NOSPACE_LANGS))
+    return out
+
+
+def reflow_srt(src, dst, lang=TARGET_LANG, max_line=None):
+    """Hazır bir .srt dosyasının uzun satırlarını bölüp dst'ye yazar (eski çeviriler için)."""
+    write_srt(dst, reflow_cues(parse_srt(src), None, lang, max_line))
+
+
 # ================================================================ Ollama
 def ollama_models(host=OLLAMA_HOST, timeout=2.5):
     """-> ("down", []) | ("ok", [yüklü model adları])"""
@@ -801,9 +1013,25 @@ class TranslateWorker(QThread):
         except Exception:
             return 0.0
 
+    def _reflowed(self, cues, text_of):
+        """Çeviri satırlarını (ayar açıksa) okunur uzunlukta satırlara/altyazılara böler."""
+        cfg = load_config()
+        if not cfg.get("auto_split", True):
+            out = []
+            for c in cues:
+                t = text_of(c)
+                if t is not None:
+                    out.append({"start": c["start"], "end": c["end"], "text": t})
+            return out
+        try:
+            ml = max(20, min(80, int(cfg.get("max_line") or REFLOW_MAX_LINE)))
+        except (TypeError, ValueError):
+            ml = REFLOW_MAX_LINE
+        return reflow_cues(cues, text_of, self.dst_lang, ml)
+
     def _write_live(self, cues, result):
         tmp = self.live_path + ".tmp"
-        write_srt(tmp, cues, lambda c: result.get(c["n"]))
+        write_srt(tmp, self._reflowed(cues, lambda c: result.get(c["n"])))
         _replace(tmp, self.live_path)
 
     def run(self):
@@ -838,7 +1066,7 @@ class TranslateWorker(QThread):
                     last_emit = time.monotonic()
 
             part = self.out_path + ".part"
-            write_srt(part, cues, lambda c: tr.result.get(c["n"], c["text"]))
+            write_srt(part, self._reflowed(cues, lambda c: tr.result.get(c["n"], c["text"])))
             _replace(part, self.out_path)
             if self.live:
                 self._write_live(cues, tr.result)
