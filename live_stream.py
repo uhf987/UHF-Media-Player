@@ -374,7 +374,9 @@ class LiveStreamMixin:
             return
         self.start_record()
 
-    def start_record(self):
+    def start_record(self, keep_restarts=False):
+        if not keep_restarts:
+            self._rec_restarts = 0
         url = self._stream_url
         out_dir = self._ls_rec_dir()
         try:
@@ -384,12 +386,18 @@ class LiveStreamMixin:
             return
 
         path = os.path.join(out_dir, f"canli_{datetime.now():%Y%m%d_%H%M%S}.{self._ls_rec_fmt()}")
-        args = ["-hide_banner", "-loglevel", "warning", "-nostats", "-y",
+        args = ["-hide_banner", "-loglevel", "info", "-nostats", "-y",
                 "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
         if self._stream_ua:
             args += ["-user_agent", self._stream_ua]
         if self._stream_referer:
             args += ["-referer", self._stream_referer]
+        # HLS (m3u8) için dayanıklılık: tek bir segment hatası ya da kısa süreli
+        # liste yenileme sorunu kaydı bitirmesin.
+        args += ["-max_reload", "100", "-seg_max_retry", "10",
+                 "-reconnect_on_network_error", "1",
+                 "-reconnect_on_http_error", "4xx,5xx",
+                 "-fflags", "+genpts+discardcorrupt"]
         args += ["-i", url, "-c", "copy", path]
 
         proc = QProcess()
@@ -416,6 +424,10 @@ class LiveStreamMixin:
         self.lbl_rec.setText("00:00:00 · 0 B")
         self._rec_timer.start()
         self.status_label.setText(f"Kayıt başladı: {path}")
+
+    def _ls_resume_record(self):
+        if self._rec_proc is None and self._stream_url and not self._rec_stopping:
+            self.start_record(keep_restarts=True)
 
     def stop_record(self):
         proc = self._rec_proc
@@ -494,6 +506,12 @@ class LiveStreamMixin:
             return
 
         note = "" if stopped_by_user else "  (yayın kesilmiş olabilir)"
+        if not stopped_by_user and not quiet:
+            print("[kayıt] ffmpeg beklenmedik bitti, çıkış kodu:", code, "|", self._rec_log[-1500:])
+            if getattr(self, "_rec_restarts", 0) < 20:
+                self._rec_restarts = getattr(self, "_rec_restarts", 0) + 1
+                note += f"  → yeni parça başlatılıyor ({self._rec_restarts})"
+                QTimer.singleShot(2000, self._ls_resume_record)
         self.status_label.setText(
             f"✓ Kayıt kaydedildi: {path}  [{_fmt_hms(elapsed)} · {_fmt_size(size)}]{note}")
 
