@@ -117,7 +117,17 @@ python video_studio_player.py
 
 Programı başka bilgisayara taşımak bu dosyaları taşımaz; her kullanıcı kendi modellerini 📦'tan indirir. Modelleri paketlemek istemezseniz bu klasörler dağıtıma girmez.
 
-## Exe oluşturma (PyInstaller)
+## Bağımsız paket (Python'suz bilgisayarlar için)
+
+`derle.bat` dosyasına çift tıklayın (**Nuitka** ile derler; PyInstaller için `derle.bat --pyinstaller`). Ses tanıma motoru, ffmpeg, libmpv ve Visual C++ dosyaları pakete konur; hedef bilgisayarda Python ya da Subtitle Edit gerekmez.
+
+- **Yalnızca derleyen bilgisayarda:** 64 bit Python 3.12, internet ve proje klasöründe `libmpv-2.dll`. C derleyicisi yoksa Nuitka kendisi indirir. İlk derleme uzun sürer.
+- İsterseniz bir Whisper modeli ve NVIDIA (CUDA) kütüphaneleri de pakete eklenir.
+- Derleme sonunda paket `--selftest` ile sınanır; çıktı `dist\UHF\` ve `dist\UHF-tasinabilir.zip`.
+- Hedef bilgisayara klasörün **tamamını** kopyalayın.
+- Çeviri için hedef bilgisayarda ayrıca Ollama gerekir.
+
+## Elle exe oluşturma (PyInstaller)
 
 `video_studio_player.py`, `win98.py` (Windows 98 görünümü), `live_stream.py` ve `live_subtitle.py` aynı klasörde olmalıdır.
 

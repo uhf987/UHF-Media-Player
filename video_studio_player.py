@@ -2714,7 +2714,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         fw_err = LIVE.fw_import_error()
         if fw_err and not LIVE.find_xxl_exe():    # ne Python içi ne Subtitle Edit motoru var
             QMessageBox.warning(self, "Ses tanıma bileşeni yüklenemedi",
-                                LIVE.fw_missing_message(fw_err) + LIVE.XXL_HINT)
+                                LIVE.fw_missing_message(fw_err))
             self.asr_btn.setChecked(False)
             return
 
@@ -4214,6 +4214,12 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
 
 
 def main():
+    # "--selftest [rapor.txt]": pencere açmadan paketin eksiksiz olduğunu sınar (derle.py kullanır)
+    if "--selftest" in sys.argv:
+        import engine_check
+        rest = sys.argv[sys.argv.index("--selftest") + 1:]
+        sys.exit(engine_check.run(rest[0] if rest else None, LIVE, FFMPEG, FFPROBE))
+
     # Windows görev çubuğunda uygulamanın KENDİ simgesiyle ve ayrı bir
     # uygulama olarak görünmesi için (aksi halde python/genel grup altında
     # toplanıp simge kaybolabiliyor). QApplication'dan ÖNCE çağrılmalı.

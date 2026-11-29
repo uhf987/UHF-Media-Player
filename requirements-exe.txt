@@ -1,0 +1,14 @@
+# derle.bat bu sürümlerle derler (Windows 64 bit, Python 3.12)
+PyQt5==5.15.11
+PyQt5-Qt5==5.15.2
+mpv==1.0.8
+requests==2.34.2
+numpy==2.5.5
+faster-whisper==1.2.1
+ctranslate2==4.9.1
+onnxruntime==1.32.0
+av==17.1.0
+shazamio==0.9.0
+nuitka==4.4
+# yalnızca "derle.bat --pyinstaller" için
+pyinstaller==6.22.3

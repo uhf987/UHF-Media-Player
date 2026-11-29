@@ -212,10 +212,20 @@ def whisper_dir():
     return d
 
 
+def bundled_models_dir():
+    base = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+    return os.path.join(os.path.dirname(base), "models")
+
+
 def whisper_model_dir(mid):
     """Klasör adı 'faster-whisper-<id>' (faster-whisper-xxl bu düzeni bekler).
     Eski sürümde 'whisper/<id>' olarak inmiş model varsa anında yeniden adlandırılır."""
     new = os.path.join(whisper_dir(), "faster-whisper-" + mid)
+    # programla birlikte gelen model (exe'nin yanındaki 'models' klasörü)
+    packed = os.path.join(bundled_models_dir(), "faster-whisper-" + mid)
+    if (os.path.isfile(os.path.join(packed, ".complete"))
+            and not os.path.isfile(os.path.join(new, ".complete"))):
+        return packed
     old = os.path.join(whisper_dir(), mid)
     if not os.path.exists(new) and os.path.isdir(old):
         try:
@@ -1081,7 +1091,8 @@ class TranslateWorker(QThread):
 
 
 def is_frozen():
-    return bool(getattr(sys, "frozen", False))
+    # PyInstaller sys.frozen ayarlar; Nuitka ise her modüle __compiled__ ekler
+    return bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
 
 
 def fw_import_error():
@@ -1105,18 +1116,14 @@ def fw_import_error():
 
 
 def fw_missing_message(err=None):
-    """faster-whisper yüklenemediğinde gösterilecek metin. Gerçek hata (err) varsa
-    onu da gösterir; bileşen gerçekten yoksa kurulum/derleme yolunu söyler."""
-    real_missing = (err is None) or ("No module named 'faster_whisper'" in err) \
-        or ("import of faster_whisper halted" in err)
-    if real_missing:
-        if is_frozen():
-            return ("Bu sürümde ses tanıma bileşeni (faster-whisper) pakete dahil edilmemiş.\n\n"
-                    "Programı derlerken şu bayrakları ekleyip yeniden derleyin:\n"
-                    "    --collect-data faster_whisper --collect-binaries ctranslate2")
-        return "faster-whisper kurulu değil.\nKomut: pip install faster-whisper"
-    return ("Ses tanıma bileşeni (faster-whisper) pakette var ama yüklenemedi.\n"
-            "Asıl hata:\n\n" + err)
+    """faster-whisper yüklenemediğinde gösterilecek metin (asıl hata varsa onu da gösterir)."""
+    detail = ("\n\nAsıl hata:\n" + err) if err else ""
+    if is_frozen():
+        return ("Programın ses tanıma bileşeni yüklenemedi; paket eksik ya da bozuk olabilir.\n"
+                "Klasörün tamamını (özellikle _internal) kopyaladığınızdan emin olun. Sorun sürerse "
+                "Microsoft Visual C++ Redistributable (x64) kurun." + detail)
+    return ("faster-whisper yüklenemedi.\nKaynak koddan çalıştırıyorsanız: "
+            "pip install faster-whisper" + detail)
 
 
 def have_faster_whisper():
@@ -1154,10 +1161,6 @@ def add_cuda_dll_dirs():
                 pass
             if d not in os.environ.get("PATH", ""):
                 os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
-
-
-XXL_HINT = ("\n\nAlternatif: Subtitle Edit'te kurulu 'Purfview Faster Whisper XXL' bulunursa "
-            "program onu otomatik kullanır (Subtitle Edit > Video > Sesten metne > motor indir).")
 
 
 def _se_roots():
@@ -1200,6 +1203,10 @@ def xxl_model_args(exe, model_path):
 def cuda_available():
     add_cuda_dll_dirs()
     try:
+        if sys.platform == "win32":
+            # ekran kartı olsa da cuBLAS yoksa GPU ile tanıma çalışmaz
+            import ctypes
+            ctypes.WinDLL("cublas64_12.dll", winmode=0)
         import ctranslate2
         return ctranslate2.get_cuda_device_count() > 0
     except Exception:
@@ -1343,7 +1350,7 @@ class TranscribeWorker(QThread):
             else:
                 xxl = find_xxl_exe()
                 if not xxl:
-                    self.failed.emit(fw_missing_message(fw_err) + XXL_HINT)
+                    self.failed.emit(fw_missing_message(fw_err))
                     return
 
             self.progress.emit(-1, "Ses çıkarılıyor…")
