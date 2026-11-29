@@ -87,10 +87,13 @@ class CompareSlot(QLabel):
             self._restyle()
 
     def _restyle(self):
-        border, bg = ("#3a6ea5", "#26384d") if self._active else ("#555555", "#2b2b2b")
+        # seçili yuva: çökük + beyaz; diğeri: kabartma gri
+        edge = ("#808080 #ffffff #ffffff #808080" if self._active
+                else "#ffffff #404040 #404040 #ffffff")
+        bg = "#ffffff" if self._active else "#c0c0c0"
         self.setStyleSheet(
-            f"QLabel{{padding:4px 10px;border:2px solid {border};"
-            f"border-radius:6px;background:{bg};color:#e8e8e8;}}"
+            "QLabel{padding:3px 8px;border-style:solid;border-width:2px;"
+            f"border-color:{edge};background:{bg};color:black;}}"
         )
 
     def _refresh_text(self):
@@ -142,7 +145,7 @@ class CompareBadge(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#3a6ea5") if self._which == 2 else QColor("#2b2b2b"))
+        p.fillRect(self.rect(), QColor("#1084d0") if self._which == 2 else QColor("#000080"))
         p.setPen(QColor("#ffffff"))
         f = QFont(self.font())
         f.setBold(True)
@@ -195,7 +198,7 @@ class CompareModeMixin:
         self.cmp_slot2 = CompareSlot(2)
         self.lbl_cmp_info = QLabel("")
         self.lbl_cmp_info.setToolTip(CMP_HINT)
-        self.lbl_cmp_info.setStyleSheet("color:#aaaaaa;padding:0 6px;")
+        self.lbl_cmp_info.setStyleSheet("color:#404040;padding:0 6px;")
         lay.addWidget(self.cmp_slot1, 1)
         lay.addWidget(self.cmp_slot2, 1)
         lay.addWidget(self.lbl_cmp_info)

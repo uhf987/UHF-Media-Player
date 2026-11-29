@@ -94,13 +94,13 @@ from PyQt5.QtCore import (  # noqa: E402
 )
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PyQt5.QtGui import (  # noqa: E402
-    QPainter, QColor, QPen, QRegion, QPalette, QCursor, QIcon, QPixmap, QFont,
+    QPainter, QColor, QPen, QRegion, QCursor, QIcon, QPixmap, QKeySequence,
 )
 from PyQt5.QtWidgets import (  # noqa: E402
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QFrame, QPushButton, QSlider, QLabel, QComboBox, QSizePolicy, QDialog,
     QDialogButtonBox, QStyle, QStyleOptionSlider, QCheckBox, QRadioButton,
-    QButtonGroup, QFileDialog, QMessageBox, QProgressDialog, QMenu,
+    QButtonGroup, QFileDialog, QMessageBox, QProgressDialog, QMenu, QMenuBar, QAction,
 )
 
 
@@ -149,7 +149,7 @@ MUSIC_ID_READ_SECONDS = 10
 MUSIC_ID_SILENCE_THRESH = 0.01
 
 # Sesten altyazı (Whisper) + canlı Türkçe çeviri (Ollama/TranslateGemma) ve
-# 📦 Model Ayarları penceresi: live_subtitle.py. Dosya yoksa/yüklenemezse özellik
+# Araçlar > Model ayarları penceresi: live_subtitle.py. Dosya yoksa/yüklenemezse özellik
 # sessizce devre dışı kalır, oynatıcı çalışır.
 import shutil  # noqa: E402
 from PyQt5.QtWidgets import (QTableWidget, QTableWidgetItem, QHeaderView,  # noqa: E402
@@ -170,6 +170,7 @@ except Exception as _sync_err:  # pragma: no cover
 
 # ⇄ Karşılaştırma (A/B) modu: iki videoyu aynı karede, sol tık basılı = 2. video
 from compare_mode import CompareModeMixin  # noqa: E402
+import win98  # noqa: E402  (Windows 98 görünümü)
 # 🔗 canlı yayın (m3u8) açma + ● kayıt
 from live_stream import LiveStreamMixin  # noqa: E402
 
@@ -349,36 +350,6 @@ class VideoFrame(QFrame):
 
 
 # --------------------------------------------------------------------------- #
-#  Özel (frameless) pencere için üst çubuk: buradan tutup pencere taşınabilir,
-#  çift tıklayınca büyüt/eski boyut arasında geçiş yapar. Qt'nin Qt 5.15+ ile
-#  gelen startSystemMove() API'sini kullanıyoruz - işletim sistemine devrediyor,
-#  elle piksel piksel sürükleme koduna göre çok daha sağlam.
-# --------------------------------------------------------------------------- #
-class TitleBar(QWidget):
-    doubleClicked = pyqtSignal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        # Açık ok imleci: CentralWidget'ın yeniden boyutlandırma imleci
-        # üst çubuğa (ve düğmelerine) miras kalmasın.
-        self.setCursor(Qt.ArrowCursor)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            handle = self.window().windowHandle()
-            if handle is not None:
-                handle.startSystemMove()
-                event.accept()
-                return
-        super().mousePressEvent(event)
-
-    def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.doubleClicked.emit()
-        super().mouseDoubleClickEvent(event)
-
-
-# --------------------------------------------------------------------------- #
 #  Merkezi widget: pencere kenarlarından tutup yeniden boyutlandırabilmek için
 #  ince bir boşluk (BORDER piksel) bırakır. Bu boşluk video_frame'in NATIVE
 #  penceresinin DIŞINDA kaldığı için fare olaylarını normal şekilde alır -
@@ -386,7 +357,7 @@ class TitleBar(QWidget):
 #  startSystemResize() de Qt 5.15+ ile gelir, işletim sistemine devreder.
 # --------------------------------------------------------------------------- #
 class CentralWidget(QWidget):
-    BORDER = 5
+    BORDER = 4
 
     def __init__(self, window, parent=None):
         super().__init__(parent)
@@ -421,6 +392,13 @@ class CentralWidget(QWidget):
         Qt.TopEdge | Qt.RightEdge: Qt.SizeBDiagCursor,
         Qt.BottomEdge | Qt.LeftEdge: Qt.SizeBDiagCursor,
     }
+
+    def paintEvent(self, event):
+        # pencerenin klasik kabartmalı dış çerçevesi
+        if not (self._window.isMaximized() or self._window.isFullScreen()):
+            p = QPainter(self)
+            win98.draw_bevel(p, self.rect())
+            p.end()
 
     def mouseMoveEvent(self, event):
         if self._window.isMaximized() or self._window.isFullScreen():
@@ -518,7 +496,7 @@ class SubtitleSettingsDialog(QDialog):
 
 
 class TargetLangDialog(QDialog):
-    """🌐 Translate: kaynak ve hedef dil seçimi. Kaynak dil Whisper'ın algıladığı dille
+    """Translate: kaynak ve hedef dil seçimi. Kaynak dil Whisper'ın algıladığı dille
     gelir; yanlışsa buradan düzeltilir (dosya adı da düzeltilir). Üstte favori diller
     (varsayılan Türkçe/İngilizce), altta tüm diller. Kaynakla aynı dil hedef olamaz.
     Sonuç: `chosen` (hedef), `chosen_src` (kaynak)."""
@@ -556,7 +534,7 @@ class TargetLangDialog(QDialog):
 
         hint = QLabel("Çeviri TranslateGemma ile yapılır; dosya videonun yanına\n"
                       "film.ai.<dil>.srt olarak kaydedilir.")
-        hint.setStyleSheet("color: gray;")
+        hint.setStyleSheet("color:#404040;")
         layout.addWidget(hint)
 
         box = QDialogButtonBox()
@@ -603,7 +581,7 @@ class TargetLangDialog(QDialog):
 
 
 class ModelSettingsDialog(QDialog):
-    """📦 Model Ayarları: Whisper (sesi yazıya çevirme) modellerini listeler - buradan
+    """Araçlar > Model ayarları: Whisper (sesi yazıya çevirme) modellerini listeler - buradan
     indirilir/silinir/seçilir - ve TranslateGemma (çeviri) boyutunu (4B/12B/27B) seçtirir.
     TranslateGemma'yı bu pencere İNDİRMEZ; yüklü değilse Ollama komutunu gösterir.
     Seçimler anında kaydedilir. İndirme sürerken pencere kapanırsa indirme durur
@@ -667,7 +645,7 @@ class ModelSettingsDialog(QDialog):
         """Satır kaydıran etiketler kutu düzeninde sıkışıp tabloların üstüne binmesin diye
         yüksekliği baştan ayrılır."""
         lbl.setWordWrap(True)
-        lbl.setStyleSheet("color:#999;")
+        lbl.setStyleSheet("color:#404040;")
         lbl.setMinimumHeight(self.fontMetrics().lineSpacing() * lines + 6)
 
     def _new_table(self):
@@ -955,7 +933,7 @@ class IdleSignalWidget(QWidget):
 
         # "UHF" - piksel yazı tipiyle
         pixel_size = 10
-        _draw_pixel_text(painter, "UHF", ox, oy, pixel_size, QColor(232, 20, 10))
+        _draw_pixel_text(painter, "UHF", ox + (logo_w - 17 * pixel_size) // 2, oy, pixel_size, QColor(232, 20, 10))
         text_height = 7 * pixel_size
 
         # Ayar çubuğu satırı: solda KALIN çubuklar ("I I I I I I I I"),
@@ -1359,19 +1337,19 @@ class TrimBar(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        track = QRect(0, h // 2 - 3, w, 6)
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(90, 90, 90))
-        painter.drawRoundedRect(track, 3, 3)
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.fillRect(self.rect(), win98.FACE)
+        track = QRect(0, h // 2 - 4, w, 8)
+        painter.fillRect(track, win98.LIGHT)
+        win98.draw_bevel(painter, track, sunken=True)
 
         left, right, x0, x1 = self._handle_rects()
         selected = QRect(x0, h // 2 - 3, max(1, x1 - x0), 6)
-        painter.setBrush(QColor(255, 59, 48, 190))
-        painter.drawRoundedRect(selected, 3, 3)
+        painter.fillRect(selected, win98.NAVY)
 
-        painter.setBrush(QColor(255, 255, 255))
-        painter.drawRoundedRect(left, 3, 3)
-        painter.drawRoundedRect(right, 3, 3)
+        for handle in (left, right):
+            painter.fillRect(handle, win98.FACE)
+            win98.draw_bevel(painter, handle)
         painter.end()
 
 
@@ -1486,7 +1464,7 @@ class FilmStrip(QWidget):
         # merkez (tutamacın bulunduğu) kareyi vurgula
         cx = int(self.HALF * cell_w)
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor(255, 59, 48), 2))
+        painter.setPen(QPen(win98.NAVY_END, 2))
         painter.drawRect(QRect(cx + 1, 1, int(cell_w) - 2, img_h - 2))
 
         # başlık (sol üst)
@@ -1572,18 +1550,12 @@ class FullscreenControls(QWidget):
         self.setFocusPolicy(Qt.NoFocus)
         self.setCursor(Qt.ArrowCursor)
         self.setAutoFillBackground(True)
-        pal = self.palette()
-        pal.setColor(QPalette.Window, QColor(20, 20, 20))
-        self.setPalette(pal)
-        self.setWindowOpacity(0.92)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 10, 16, 10)
         layout.setSpacing(12)
 
-        self.play_btn = QPushButton("▶")
-        self.play_btn.setFixedSize(40, 32)
-        self.play_btn.setFocusPolicy(Qt.NoFocus)
+        self.play_btn = win98.PlayButton()
         layout.addWidget(self.play_btn)
 
         self.seek_slider = ClickableSlider(Qt.Horizontal)
@@ -1886,73 +1858,104 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             self.open_file(path)
 
     # ------------------------------------------------------------------ UI
+    def _build_menu(self):
+        """Seyrek kullanılan her şey menüde; araç çubuğunda yalnızca sık işler."""
+        bar = QMenuBar()
+        bar.setNativeMenuBar(False)
+        bar.setFocusPolicy(Qt.NoFocus)
+
+        def act(menu, text, tip="", shortcut=None, checkable=False):
+            a = QAction(text, self)
+            a.setCheckable(checkable)
+            a.setToolTip(tip or text)
+            if shortcut:
+                a.setShortcut(QKeySequence(shortcut))
+                self.addAction(a)   # menü gizliyken (tam ekran) de çalışsın
+            menu.addAction(a)
+            return a
+
+        m_file = bar.addMenu("&Dosya")
+        m_view = bar.addMenu("&Görünüm")
+        m_tools = bar.addMenu("&Araçlar")
+        for m in (m_file, m_view, m_tools):
+            m.setToolTipsVisible(True)
+
+        self.act_open = act(m_file, "Video aç…", shortcut="Ctrl+O")
+        self.act_url = act(m_file, "Canlı yayın linki aç…", shortcut="Ctrl+L")
+        m_file.addSeparator()
+        self.screenshot_btn = act(m_file, "Ekran görüntüsü al",
+                                  "Masaüstüne kaydedilir", shortcut="Ctrl+S")
+        m_file.addSeparator()
+        self.act_quit = act(m_file, "Çıkış")
+
+        self.btn_ar_43 = act(m_view, "4:3 oranı",
+                             "Videoyu 4:3 yap (tekrar seçince orijinale döner)", checkable=True)
+        self.btn_ar_169 = act(m_view, "16:9 oranı",
+                              "Videoyu 16:9 yap (tekrar seçince orijinale döner)", checkable=True)
+        m_view.addSeparator()
+        self.btn_cmp = act(m_view, "Karşılaştırma modu",
+                           "İki videoyu aynı karede karşılaştır; Tab ile 1 ↔ 2 geçiş",
+                           checkable=True)
+        self.btn_pin = act(m_view, "Her zaman üstte", checkable=True)
+        m_view.addSeparator()
+        self.act_fullscreen = act(m_view, "Tam ekran (videoya çift tık)")
+
+        self.music_id_btn = act(m_tools, "Şarkıyı tanı (Shazam)",
+                                "Tanınamazsa dosyaya hiç dokunulmaz.")
+        self.chk_auto_rename = act(
+            m_tools, "Tanınınca dosyayı yeniden adlandır",
+            "İşaretli değilse sadece sonucu gösterir, dosyaya dokunmaz", checkable=True)
+        m_tools.addSeparator()
+        self.model_btn = act(
+            m_tools, "Model ayarları…",
+            "Whisper modellerini indir/seç, TranslateGemma boyutunu (4B/12B/27B) seç")
+        return bar
+
+    @staticmethod
+    def _symmetric_row(left, center, right):
+        """Üç bölmeli satır: yan bölmeler eşit genişlikte, orta bölme tam ortada."""
+        boxes = []
+        for items, align in ((left, "left"), (right, "right")):
+            box = QWidget()
+            lay = QHBoxLayout(box)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(win98.GAP)
+            if align == "right":
+                lay.addStretch(1)
+            for w in items:
+                lay.addWidget(w)
+            if align == "left":
+                lay.addStretch(1)
+            boxes.append(box)
+        side = max(b.sizeHint().width() for b in boxes)
+        for b in boxes:
+            b.setMinimumWidth(side)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(win98.GAP)
+        row.addWidget(boxes[0], 1)
+        for w in center:
+            row.addWidget(w)
+        row.addWidget(boxes[1], 1)
+        return row
+
     def _build_ui(self):
         self.central_widget = CentralWidget(self)
         self.setCentralWidget(self.central_widget)
         main_layout = QVBoxLayout(self.central_widget)
         main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(4)
+        main_layout.setSpacing(2)
         self.main_layout = main_layout
 
-        self.btn_open = QPushButton("📂")
-        self.btn_open.setFixedWidth(40)
-        self.btn_open.setToolTip("Video Aç")
-
-        # ---- pencere kontrol düğmeleri (native başlık çubuğunun yerine) ----
-        self.btn_pin = QPushButton("📌")
-        self.btn_pin.setCheckable(True)
-        self.btn_pin.setToolTip("Her Zaman Üstte Tut")
-        # En-boy oranı düğmeleri (L/R mono gibi: biri işaretliyse o oran
-        # uygulanır, ikisi de işaretsizse video orijinal oranına döner).
-        self.btn_cmp = QPushButton("⇄")
-        self.btn_cmp.setCheckable(True)
-        self.btn_cmp.setToolTip(
-            "Karşılaştırma modu: iki videoyu aynı karede karşılaştır; "
-            "Tab ile 1 ↔ 2 geçiş")
-        self.btn_ar_43 = QPushButton("4:3")
-        self.btn_ar_169 = QPushButton("16:9")
-        self.btn_ar_43.setCheckable(True)
-        self.btn_ar_169.setCheckable(True)
-        self.btn_ar_43.setToolTip("Videoyu 4:3 yap (tekrar basınca orijinale döner)")
-        self.btn_ar_169.setToolTip("Videoyu 16:9 yap (tekrar basınca orijinale döner)")
-        self.btn_min = QPushButton("─")
-        self.btn_max = QPushButton("▢")
-        self.btn_close = QPushButton("✕")
-        self.btn_min.setToolTip("Küçült")
-        self.btn_max.setToolTip("Büyüt")
-        self.btn_close.setToolTip("Kapat")
-        for b in (self.btn_pin, self.btn_cmp, self.btn_ar_43, self.btn_ar_169,
-                  self.btn_min, self.btn_max, self.btn_close):
-            b.setFixedSize(40, 32)
-            b.setFocusPolicy(Qt.NoFocus)
-            b.setStyleSheet(
-                "QPushButton{background:transparent;border:none;border-radius:0;font-size:14px;}"
-                "QPushButton:hover{background:#4a4a4a;}"
-                "QPushButton:checked{background:#3a6ea5;}"
-            )
-        self.btn_close.setStyleSheet(
-            "QPushButton{background:transparent;border:none;border-radius:0;font-size:14px;}"
-            "QPushButton:hover{background:#e81123;color:white;}"
-        )
-
-        top_bar = QHBoxLayout()
-        top_bar.setContentsMargins(6, 0, 0, 0)
-        top_bar.setSpacing(0)
-        top_bar.addWidget(self.btn_open)
-        self._ls_build_top_buttons(top_bar)   # 🔗 link aç + ● kayıt
-        top_bar.addStretch(1)
-        top_bar.addWidget(self.btn_cmp)
-        top_bar.addWidget(self.btn_ar_43)
-        top_bar.addWidget(self.btn_ar_169)
-        top_bar.addWidget(self.btn_pin)
-        top_bar.addWidget(self.btn_min)
-        top_bar.addWidget(self.btn_max)
-        top_bar.addWidget(self.btn_close)
-        self.top_bar_widget = TitleBar()
-        self.top_bar_widget.setFixedHeight(36)
-        self.top_bar_widget.setLayout(top_bar)
+        # ---- başlık çubuğu + menü ----
+        self.top_bar_widget = win98.TitleBar(self)
+        self.btn_min = self.top_bar_widget.btn_min
+        self.btn_max = self.top_bar_widget.btn_max
+        self.btn_close = self.top_bar_widget.btn_close
         self.top_bar_widget.doubleClicked.connect(self._toggle_maximize)
         main_layout.addWidget(self.top_bar_widget)
+        self.menu_bar = self._build_menu()
+        main_layout.addWidget(self.menu_bar)
 
         # ---- video alanı: mpv + kırpma katmanı aynı hücrede üst üste ----
         self.video_frame = VideoFrame()
@@ -1984,15 +1987,22 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         video_area.addWidget(self.idle_logo, 0, 0)
         video_container = QWidget()
         video_container.setLayout(video_area)
-        main_layout.addWidget(video_container, 1)
+        # çökük (sunken) video çerçevesi
+        self.video_border = QFrame()
+        self.video_border.setFrameStyle(QFrame.Panel | QFrame.Sunken)
+        self.video_border.setLineWidth(2)
+        border_layout = QVBoxLayout(self.video_border)
+        border_layout.setContentsMargins(0, 0, 0, 0)
+        border_layout.addWidget(video_container)
+        main_layout.addWidget(self.video_border, 1)
         self._cmp_build_ui(video_container, main_layout)   # ⇄ 1 | 2 yuva paneli
         video_container.setCursor(Qt.ArrowCursor)
         self.idle_logo.raise_()
 
         self.lbl_dim = QLabel(video_container)
         self.lbl_dim.setStyleSheet(
-            "background: rgba(0,0,0,170); color: white; padding: 5px 10px;"
-            "border-radius: 5px; font-weight: bold; font-size: 12px;"
+            "background: #ffffe1; color: black; padding: 3px 6px;"
+            "border: 1px solid black;"
         )
         self.lbl_dim.move(10, 10)
         self.lbl_dim.hide()
@@ -2000,13 +2010,19 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         # ---- oynatma kontrolleri (tam ekranda gizlenir) ----
         self.controls_panel = QWidget()
         controls_panel_layout = QVBoxLayout(self.controls_panel)
-        controls_panel_layout.setContentsMargins(6, 4, 6, 0)
+        controls_panel_layout.setContentsMargins(6, 4, 6, 2)
+        controls_panel_layout.setSpacing(6)
 
         seek_layout = QHBoxLayout()
         self.seek_slider = ClickableSlider(Qt.Horizontal)
         self.seek_slider.setRange(0, self.SEEK_RANGE)
         self.seek_slider.setMinimumHeight(22)  # tıklaması/tutması daha kolay
-        self.time_label = QLabel("00:00 / 00:00")
+        self.lbl_pos = QLabel("00:00")
+        self.time_label = QLabel("00:00")     # sağ: toplam süre / kesme bitişi
+        for lbl in (self.lbl_pos, self.time_label):
+            lbl.setFrameStyle(QFrame.Panel | QFrame.Sunken)
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setFixedSize(60, 20)
 
         # ---- kesme (trim) çubuğu: makas işaretlenince zaman çizgisinin
         # TAM ÜZERİNE biner (aynı hücrede üst üste) - kullanıcı tutamaçları
@@ -2021,6 +2037,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         seek_stack_widget = QWidget()
         seek_stack_widget.setLayout(seek_stack)
 
+        seek_layout.addWidget(self.lbl_pos)
         seek_layout.addWidget(seek_stack_widget, 1)
         seek_layout.addWidget(self.time_label)
         controls_panel_layout.addLayout(seek_layout)
@@ -2041,6 +2058,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             b.setFixedWidth(40)
         trim_controls = QHBoxLayout()
         trim_controls.setContentsMargins(0, 0, 0, 0)
+        trim_controls.addStretch(1)
         trim_controls.addWidget(QLabel("Başlangıç:"))
         trim_controls.addWidget(self.btn_trim_start_minus)
         trim_controls.addWidget(self.lbl_trim_start)
@@ -2075,44 +2093,24 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.filmstrip_row.hide()
         controls_panel_layout.addWidget(self.filmstrip_row)
 
-        controls_layout = QHBoxLayout()
-        self.play_btn = QPushButton("▶")
-        self.play_btn.setFixedWidth(40)
-        controls_layout.addWidget(self.play_btn)
+        # ---- 1. satır: [aç/kayıt]   [geri  oynat  ileri]   [ses, düzenle] ----
+        self.btn_open = win98.button("Aç", "Video Aç (Ctrl+O)", width=52)
+        left_box = QHBoxLayout()
+        self._ls_build_top_buttons(left_box)   # Link + Kayıt + saat kutusu
+        left_items = [self.btn_open, self.btn_url, self.btn_rec, self.edt_rec_time]
 
-        self.screenshot_btn = QPushButton("📷")
-        self.screenshot_btn.setFixedWidth(40)
-        self.screenshot_btn.setToolTip("Ekran görüntüsü al (Masaüstüne kaydedilir)")
-        controls_layout.addWidget(self.screenshot_btn)
-
-        self.music_id_btn = QPushButton("🎵")
-        self.music_id_btn.setFixedWidth(40)
-        self.music_id_btn.setToolTip(
-            "Şarkıyı Tanı (Shazam)\n"
-            "Tanınamazsa dosyaya hiç dokunulmaz."
-        )
-        controls_layout.addWidget(self.music_id_btn)
-
-        self.chk_auto_rename = QCheckBox("✓")
-        self.chk_auto_rename.setChecked(False)
-        self.chk_auto_rename.setToolTip(
-            "Tanınınca dosyayı otomatik yeniden adlandır\n"
-            "(işaretli değilse sadece sonucu gösterir, dosyaya dokunmaz)"
-        )
-        controls_layout.addWidget(self.chk_auto_rename)
+        self.btn_back = win98.button("« 3 sn", "3 sn geri (←)")
+        self.play_btn = win98.PlayButton()
+        self.btn_fwd = win98.button("3 sn »", "3 sn ileri (→)")
 
         self.volume_slider = QSlider(Qt.Horizontal)
         self.volume_slider.setRange(0, 100)
         self.volume_slider.setValue(80)
-        self.volume_slider.setMaximumWidth(150)
-        controls_layout.addWidget(self.volume_slider)
+        self.volume_slider.setFixedWidth(96)
+        self.volume_slider.setToolTip("Ses (fare tekerleği)")
 
-        self.btn_mono_l = QPushButton("L")
-        self.btn_mono_r = QPushButton("R")
-        self.btn_mono_l.setCheckable(True)
-        self.btn_mono_r.setCheckable(True)
-        self.btn_mono_l.setFixedWidth(28)
-        self.btn_mono_r.setFixedWidth(28)
+        self.btn_mono_l = win98.button("L", width=25, checkable=True)
+        self.btn_mono_r = win98.button("R", width=25, checkable=True)
         self.btn_mono_l.setToolTip(
             "Sol Kanalı Mono Yap\n"
             "Sağ kanalda sorun varsa (parazit/sessiz), her iki hoparlörden "
@@ -2123,46 +2121,42 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             "Sol kanalda sorun varsa (parazit/sessiz), her iki hoparlörden "
             "de SAĞ kanalın sesini dinlemenizi sağlar."
         )
-        self.btn_mono_l.setStyleSheet(
-            "QPushButton{background:transparent;border:1px solid #555;border-radius:4px;}"
-            "QPushButton:checked{background:#3a6ea5;border-color:#3a6ea5;}"
-        )
-        self.btn_mono_r.setStyleSheet(
-            "QPushButton{background:transparent;border:1px solid #555;border-radius:4px;}"
-            "QPushButton:checked{background:#3a6ea5;border-color:#3a6ea5;}"
-        )
-        controls_layout.addWidget(self.btn_mono_l)
-        controls_layout.addWidget(self.btn_mono_r)
+        self.btn_edit = win98.button(
+            "Düzenle", "Döndür / kırp / kes / dışa aktar araçlarını göster", checkable=True)
 
-        controls_layout.addStretch(1)
-        controls_panel_layout.addLayout(controls_layout)
+        controls_panel_layout.addLayout(self._symmetric_row(
+            left_items,
+            [self.btn_back, self.play_btn, self.btn_fwd],
+            [self.btn_mono_l, self.btn_mono_r, self.volume_slider, self.btn_edit]))
 
+        # ---- 2. satır: [ses izi | altyazı izi | ayar] ‖ [Altyazı | Çevir | Senkron] ----
         tracks_layout = QHBoxLayout()
+        tracks_layout.setSpacing(win98.GAP)
+        halves = []
+        for _ in range(2):
+            box = QWidget()
+            lay = QHBoxLayout(box)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.setSpacing(win98.GAP)
+            box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            box.setMinimumWidth(330)
+            halves.append((box, lay))
         self.audio_combo = QComboBox()
-        self.audio_combo.setPlaceholderText("🔊")
+        self.audio_combo.setPlaceholderText("Ses")
         self.audio_combo.setToolTip("Ses Kanalı")
-        tracks_layout.addWidget(self.audio_combo)
         self.subtitle_combo = QComboBox()
-        self.subtitle_combo.setPlaceholderText("💬")
+        self.subtitle_combo.setPlaceholderText("Altyazı yok")
         self.subtitle_combo.setToolTip("Altyazı")
-        tracks_layout.addWidget(self.subtitle_combo)
-        self.subtitle_settings_btn = QPushButton("⚙")
-        self.subtitle_settings_btn.setFixedWidth(40)
-        self.subtitle_settings_btn.setToolTip("Altyazı Ayarları")
-        tracks_layout.addWidget(self.subtitle_settings_btn)
+        for combo in (self.audio_combo, self.subtitle_combo):
+            combo.setFixedHeight(win98.BTN_H - 2)
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            halves[0][1].addWidget(combo, 1)
+        self.subtitle_settings_btn = win98.button("Ayar", "Altyazı Ayarları", width=52)
+        halves[0][1].addWidget(self.subtitle_settings_btn)
 
-        # Sesten altyazı (Whisper) ve canlı Türkçe çeviri (TranslateGemma): yan yana iki
-        # AYRI düğme. Etkinken mavi olur ve ilerlemeyi gösterir; tekrar basmak iptal eder.
-        # 📦 = model ayarları penceresi.
-        _live_btn_style = (
-            "QPushButton{background:transparent;border:1px solid #555;border-radius:4px;padding:3px 6px;}"
-            "QPushButton:hover{background:#4a4a4a;}"
-            "QPushButton:checked{background:#3a6ea5;border-color:#3a6ea5;}"
-        )
+        # Etkinken basılı görünür ve ilerlemeyi gösterir; tekrar basmak iptal eder.
         self.asr_btn = QPushButton(self.LIVE_IDLE_ASR)
-        self.asr_btn.setCheckable(True)
-        self.asr_btn.setFixedWidth(104)
-        self.asr_btn.setStyleSheet(_live_btn_style)
         self.asr_btn.setToolTip(
             "Sesi altyazıya çevir (Whisper)\n"
             "Önce konuşulan dili seçersiniz; yalnızca o dil yazılır, diğer kısımlar boş kalır.\n"
@@ -2170,23 +2164,15 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             "Dosya zaten varsa yeniden üretilmez, sadece yüklenir.\n"
             "Çalışırken tekrar basarsanız İPTAL eder."
         )
-        tracks_layout.addWidget(self.asr_btn)
         self.tr_btn = QPushButton(self.LIVE_IDLE_TR)
-        self.tr_btn.setCheckable(True)
-        self.tr_btn.setFixedWidth(104)
-        self.tr_btn.setStyleSheet(_live_btn_style)
         self.tr_btn.setToolTip(
             "Altyazıyı seçtiğiniz dile çevir (Ollama + TranslateGemma)\n"
             "Kaynak dil kendiliğinden bulunur; favori dillerden (Türkçe/İngilizce) ya da tüm diller listesinden seçersiniz.\n"
-            "Model boyutu (4B/12B/27B) 📦 penceresinden seçilir. Ollama açık olmalı.\n"
+            "Model boyutu (4B/12B/27B) Araçlar > Model ayarları penceresinden seçilir. Ollama açık olmalı.\n"
             "Tüm altyazı çevrilir, bitince film.ai.<dil>.srt olarak kaydedilip yüklenir.\n"
             "Çalışırken tekrar basarsanız İPTAL eder."
         )
-        tracks_layout.addWidget(self.tr_btn)
         self.sync_btn = QPushButton(self.LIVE_IDLE_SYNC)
-        self.sync_btn.setCheckable(True)
-        self.sync_btn.setFixedWidth(104)
-        self.sync_btn.setStyleSheet(_live_btn_style)
         self.sync_btn.setToolTip(
             "Sürüklediğiniz altyazıyı filme göre senkronla\n"
             "Filmin sesinden çıkarılan altyazı (Whisper) referans alınır; sizin altyazınızın\n"
@@ -2195,30 +2181,26 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             "Sonuç <altyazı>.synced.srt olarak kaydedilir; orijinal dosyaya dokunulmaz.\n"
             "Çalışırken tekrar basarsanız İPTAL eder."
         )
-        tracks_layout.addWidget(self.sync_btn)
-        self.model_btn = QPushButton("📦")
-        self.model_btn.setFixedWidth(40)
-        self.model_btn.setStyleSheet(_live_btn_style)
-        self.model_btn.setToolTip("Model ayarları: Whisper modellerini indir/seç, TranslateGemma boyutunu (4B/12B/27B) seç")
-        tracks_layout.addWidget(self.model_btn)
+        for b in (self.asr_btn, self.tr_btn, self.sync_btn):
+            b.setCheckable(True)
+            b.setFixedHeight(win98.BTN_H)
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            halves[1][1].addWidget(b, 1)
+        tracks_layout.addWidget(halves[0][0], 1)
+        tracks_layout.addWidget(win98.separator())
+        tracks_layout.addWidget(halves[1][0], 1)
         controls_panel_layout.addLayout(tracks_layout)
 
         main_layout.addWidget(self.controls_panel)
 
-        # ---- düzenleme paneli: döndür + kırp + dışa aktar ----
-        self.separator_line = QFrame()
-        line = self.separator_line
-        line.setFrameShape(QFrame.HLine)
-        line.setStyleSheet("color:#555;")
-        main_layout.addWidget(line)
-
-        self.chk_rotate = QCheckBox("🔄")
+        # ---- düzenleme paneli (Düzenle düğmesiyle açılır): ortalanmış tek satır ----
+        self.chk_rotate = QCheckBox("Döndür:")
         self.chk_rotate.setToolTip("Videoyu Döndür")
-        self.radio_cw = QRadioButton("↻ 90")
+        self.radio_cw = QRadioButton("90° sağa")
         self.radio_cw.setToolTip("Saat Yönünde 90°")
-        self.radio_ccw = QRadioButton("↺ 90")
+        self.radio_ccw = QRadioButton("90° sola")
         self.radio_ccw.setToolTip("Saat Yönü Tersine 90°")
-        self.radio_180 = QRadioButton("⤾ 180")
+        self.radio_180 = QRadioButton("180°")
         self.radio_180.setToolTip("180° (Tepetaklak)")
         self.radio_cw.setChecked(True)
         self.rotate_group = QButtonGroup(self)
@@ -2226,55 +2208,68 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.rotate_group.addButton(self.radio_ccw)
         self.rotate_group.addButton(self.radio_180)
 
-        self.chk_crop = QCheckBox("⛶")
+        self.chk_crop = QCheckBox("Kırp")
         self.chk_crop.setToolTip("Kırpmayı Uygula")
 
-        self.chk_trim = QCheckBox("✂")
+        self.chk_trim = QCheckBox("Kes")
         self.chk_trim.setToolTip(
             "Kesme (Trim) Aralığı Seç - zaman çizgisinde başlangıç/bitiş "
             "tutamaçlarını sürükleyip yalnızca o aralığı dışa aktarın."
         )
 
-        self.btn_export = QPushButton("💾")
-        self.btn_export.setFixedWidth(44)
-        self.btn_export.setToolTip("Dışa Aktar")
-        self.btn_export.setStyleSheet(
-            "QPushButton{background:#ff3b30;color:white;font-weight:bold;padding:8px;border-radius:6px;}"
-            "QPushButton:disabled{background:#666;}"
-        )
+        self.btn_export = win98.button("Dışa aktar", "Dışa Aktar")
 
-        edit_row = QHBoxLayout()
-        edit_row.setContentsMargins(6, 4, 6, 6)
-        edit_row.addWidget(self.chk_rotate)
-        edit_row.addWidget(self.radio_cw)
-        edit_row.addWidget(self.radio_ccw)
-        edit_row.addWidget(self.radio_180)
-        edit_row.addSpacing(16)
-        edit_row.addWidget(self.chk_crop)
-        edit_row.addWidget(self.chk_trim)
+        self.edit_panel = QFrame()
+        self.edit_panel.setFrameStyle(QFrame.StyledPanel | QFrame.Sunken)
+        edit_row = QHBoxLayout(self.edit_panel)
+        edit_row.setContentsMargins(8, 4, 8, 4)
+        edit_row.setSpacing(10)
         edit_row.addStretch(1)
-        edit_row.addWidget(self.btn_export)
+        for w in (self.chk_rotate, self.radio_cw, self.radio_ccw, self.radio_180,
+                  win98.separator(), self.chk_crop, self.chk_trim,
+                  win98.separator(), self.btn_export):
+            edit_row.addWidget(w)
+        edit_row.addStretch(1)
+        self.edit_panel.hide()
+        edit_wrap = QVBoxLayout()
+        edit_wrap.setContentsMargins(6, 0, 6, 2)
+        edit_wrap.addWidget(self.edit_panel)
+        main_layout.addLayout(edit_wrap)
 
-        self.edit_panel = QWidget()
-        self.edit_panel.setLayout(edit_row)
-        main_layout.addWidget(self.edit_panel)
-
+        # durum çubuğu: solda mesaj, sağda (yalnız kayıt sırasında) kayıt bilgisi
+        self.status_bar = QWidget()
+        status_row = QHBoxLayout(self.status_bar)
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(2)
         self.status_label = QLabel("")
-        self.status_label.setStyleSheet("color:#4caf50; padding: 4px 10px;")
-        main_layout.addWidget(self.status_label)
+        self.status_label.setFrameStyle(QFrame.Panel | QFrame.Sunken)
+        self.status_label.setMargin(2)
+        self.status_label.setMinimumHeight(20)
+        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.status_label.setWordWrap(True)
+        status_row.addWidget(self.status_label, 1)
+        status_row.addWidget(self.lbl_rec)
+        main_layout.addWidget(self.status_bar)
 
         # Kenar şeridindeki yeniden boyutlandırma imleci bu bölümlere miras
         # kalmasın diye hepsine açık ok imleci veriyoruz (çocuk widget'lar
         # - slider, düğme vb. - bunu miras alır; kendi imleci olanlar, ör.
         # TrimBar, kendi imlecini korur).
-        for w in (self.controls_panel, self.separator_line,
-                  self.edit_panel, self.status_label):
+        for w in (self.menu_bar, self.controls_panel,
+                  self.edit_panel, self.status_bar):
             w.setCursor(Qt.ArrowCursor)
 
         self._apply_content_margins()
 
     def _connect_signals(self):
         self.btn_open.clicked.connect(self.open_dialog)
+        self.act_open.triggered.connect(self.open_dialog)
+        self.act_url.triggered.connect(self.open_stream_dialog)
+        self.act_quit.triggered.connect(self.close)
+        self.act_fullscreen.triggered.connect(self.toggle_fullscreen)
+        self.btn_back.clicked.connect(lambda: self.seek_relative(-3))
+        self.btn_fwd.clicked.connect(lambda: self.seek_relative(3))
+        self.btn_edit.toggled.connect(self._on_edit_toggled)
         self._ls_connect_signals()
         self.btn_pin.toggled.connect(self._toggle_always_on_top)
         self.btn_cmp.toggled.connect(self._set_compare)
@@ -2284,8 +2279,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.btn_max.clicked.connect(self._toggle_maximize)
         self.btn_close.clicked.connect(self.close)
         self.play_btn.clicked.connect(self.toggle_play)
-        self.screenshot_btn.clicked.connect(self.take_screenshot)
-        self.music_id_btn.clicked.connect(self.identify_and_rename_track)
+        self.screenshot_btn.triggered.connect(self.take_screenshot)
+        self.music_id_btn.triggered.connect(self.identify_and_rename_track)
         self.btn_mono_l.toggled.connect(self._on_mono_l_toggled)
         self.btn_mono_r.toggled.connect(self._on_mono_r_toggled)
         self.volume_slider.valueChanged.connect(self.set_volume)
@@ -2306,7 +2301,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.asr_btn.clicked.connect(self.on_asr_clicked)
         self.tr_btn.clicked.connect(self.on_translate_clicked)
         self.sync_btn.clicked.connect(self.on_sync_clicked)
-        self.model_btn.clicked.connect(self.open_model_settings)
+        self.model_btn.triggered.connect(self.open_model_settings)
 
         self.chk_rotate.stateChanged.connect(self._on_rotate_settings_changed)
         self.radio_cw.toggled.connect(self._on_rotate_settings_changed)
@@ -2333,31 +2328,35 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.crop_overlay.changed.connect(self._update_dim_label)
 
     def _fit_buttons(self):
-        """Sabit piksel genişlikli düğmeler, yazı tipi büyüdüğünde (Windows metin/DPI ölçeği)
-        içeriği kesmesin: genişlik en az eskisi kadar, gerekirse içeriğe göre büyür."""
-        for b in (self.btn_open, self.btn_url, self.play_btn, self.screenshot_btn, self.music_id_btn,
-                  self.btn_mono_l, self.btn_mono_r, self.subtitle_settings_btn,
-                  self.asr_btn, self.tr_btn, self.sync_btn, self.model_btn, self.btn_export):
-            base = b.minimumWidth()
-            b.setMaximumWidth(16777215)
-            b.setMinimumWidth(max(base, b.sizeHint().width()))
+        """Sabit genişlikli düğmelerde yazı sığmazsa genişlet."""
+        for b in (self.btn_open, self.btn_url, self.btn_rec, self.btn_back, self.btn_fwd,
+                  self.btn_edit, self.subtitle_settings_btn, self.btn_export):
+            need = b.fontMetrics().horizontalAdvance(b.text()) + 14
+            if need > b.width() or need > b.minimumWidth():
+                b.setFixedWidth(max(b.minimumWidth(), need))
 
     def _disable_child_focus(self):
         """Ok tuşlarının HER ZAMAN pencereye (ileri/geri sarma) gitmesi için
         tüm kontrol widget'larının klavye odağını kapatıyoruz."""
         for w in (
-            self.btn_open, self.btn_pin, self.btn_min, self.btn_max, self.btn_close,
-            self.btn_cmp, self.btn_ar_43, self.btn_ar_169,
-            self.play_btn, self.screenshot_btn, self.music_id_btn, self.chk_auto_rename,
+            self.btn_open, self.btn_min, self.btn_max, self.btn_close,
+            self.btn_back, self.play_btn, self.btn_fwd, self.btn_edit,
             self.btn_mono_l, self.btn_mono_r, self.volume_slider,
             self.seek_slider, self.audio_combo, self.subtitle_combo,
-            self.subtitle_settings_btn, self.asr_btn, self.tr_btn, self.sync_btn, self.model_btn,
+            self.subtitle_settings_btn, self.asr_btn, self.tr_btn, self.sync_btn,
             self.chk_rotate, self.radio_cw,
             self.radio_ccw, self.radio_180, self.chk_crop, self.chk_trim,
             self.trim_bar, self.btn_trim_start_minus, self.btn_trim_start_plus,
             self.btn_trim_end_minus, self.btn_trim_end_plus, self.btn_export,
         ):
             w.setFocusPolicy(Qt.NoFocus)
+
+    def _on_edit_toggled(self, on):
+        """Panel kapanınca gizli kalan döndür/kırp/kes ayarı da kapanır."""
+        if not on:
+            for chk in (self.chk_rotate, self.chk_crop, self.chk_trim):
+                chk.setChecked(False)
+        self.edit_panel.setVisible(on and not self.isFullScreen())
 
     # ------------------------------------------------------------- video açma
     def open_dialog(self):
@@ -2483,7 +2482,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self._dropped_srt = path          # 🔄 Senkronla bu dosyayı kullanır
         if SYNC is not None:
             self.status_label.setText(
-                "Altyazı yüklendi. Filmle uyumsuzsa 🔄 Senkronla düğmesine basın.")
+                "Altyazı yüklendi. Filmle uyumsuzsa 'Senkronla' düğmesine basın.")
         QTimer.singleShot(500, self.populate_tracks)
 
     # ------------------------------------------------------------ oynatma
@@ -2527,7 +2526,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             seek_to = 0.0
 
         self.music_id_btn.setEnabled(False)
-        self.status_label.setText("🎵 Şarkı tanınıyor…")
+        self.status_label.setText("Şarkı tanınıyor…")
 
         do_rename = self.chk_auto_rename.isChecked()
         self._music_id_worker = MusicIDWorker(self.current_path, seek_to, do_rename=do_rename)
@@ -2570,10 +2569,10 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
     # çevirir (film.ai.<dil>.srt);  📦 = model ayarları (Whisper indir/seç,
     # TranslateGemma 4B/12B/27B seç). Etkinken tekrar basmak İPTAL eder.
     # Mantık live_subtitle.py içinde; burada sadece düğme/bağlantı işleri var.
-    LIVE_IDLE_ASR = "🎙 Altyazı"
-    LIVE_IDLE_TR = "🌐 Translate"
+    LIVE_IDLE_ASR = "Altyazı üret"
+    LIVE_IDLE_TR = "Çevir"
     LIVE_SUB_TITLE = "Canlı Türkçe"
-    LIVE_IDLE_SYNC = "🔄 Senkronla"
+    LIVE_IDLE_SYNC = "Senkronla"
 
     def _retire_worker(self, worker):
         """Çalışmaya devam eden bir QThread'in nesnesi çöp toplayıcıya gidip
@@ -2664,7 +2663,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         head.setEnabled(False)
         chosen = {}
         for c in favs:
-            a = menu.addAction(f"🎙 {LIVE.lang_label(c)}")
+            a = menu.addAction(f"{LIVE.lang_label(c)}")
             chosen[a] = c
         more = menu.addMenu("Diğer diller")
         for c, name in LIVE.translate_langs():
@@ -2688,8 +2687,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             return
         if self._asr_worker is not None:                  # çalışıyor -> İPTAL
             self._asr_worker.cancel()
-            self.asr_btn.setText("🎙 iptal…")
-            self.status_label.setText("🎙 İptal ediliyor…")
+            self.asr_btn.setText("iptal…")
+            self.status_label.setText("İptal ediliyor…")
             return
         if not self.current_path:
             self.status_label.setText("Önce bir dosya açın.")
@@ -2725,7 +2724,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             ans = QMessageBox.question(
                 self, "Whisper modeli yok",
                 f"Seçili Whisper modeli ({LIVE.whisper_label(mid)}) indirilmemiş.\n\n"
-                "Model Ayarları (📦) penceresi açılsın mı?",
+                "Model Ayarları penceresi açılsın mı?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
             self.asr_btn.setChecked(False)
             if ans == QMessageBox.Yes:
@@ -2741,15 +2740,15 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         w.cancelled.connect(self._asr_cancelled)
         self._asr_worker = w
         self.asr_btn.setChecked(True)
-        self.asr_btn.setText("🎙 … ✕")
-        self.status_label.setText("🎙 Altyazı üretimi başlıyor…")
+        self.asr_btn.setText("… ✕")
+        self.status_label.setText("Altyazı üretimi başlıyor…")
         w.start()
 
     def _asr_progress(self, pct, text):
-        self.asr_btn.setText(f"🎙 %{pct} ✕" if pct >= 0 else "🎙 … ✕")
+        self.asr_btn.setText(f"%{pct} ✕" if pct >= 0 else "… ✕")
         if self._sync_after_asr:
-            self.sync_btn.setText("🔄 referans…")
-        self.status_label.setText("🎙 " + text + (f"  %{pct}" if pct >= 0 else ""))
+            self.sync_btn.setText("referans…")
+        self.status_label.setText("" + text + (f"  %{pct}" if pct >= 0 else ""))
 
     def _asr_cleanup(self):
         self._retire_worker(self._asr_worker)
@@ -2797,8 +2796,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             return
         if self._sync_worker is not None:                 # çalışıyor -> İPTAL
             self._sync_worker.cancel()
-            self.sync_btn.setText("🔄 iptal…")
-            self.status_label.setText("🔄 İptal ediliyor…")
+            self.sync_btn.setText("iptal…")
+            self.status_label.setText("İptal ediliyor…")
             return
         if self._sync_after_asr:                          # referans üretiliyor -> İPTAL
             self._sync_after_asr = False
@@ -2825,7 +2824,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         if ref is None:                                   # referans yok -> önce Whisper ile üret
             ans = QMessageBox.question(
                 self, "Referans altyazı yok",
-                "Senkron için filmin sesinden bir referans altyazı gerekir. Önce 🎙 ile "
+                "Senkron için filmin sesinden bir referans altyazı gerekir. Önce 'Altyazı üret' ile "
                 "üretilecek (film uzunluğuna ve donanıma göre dakikalar sürebilir), bitince "
                 "senkron otomatik başlayacak.\n\nDevam edilsin mi?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
@@ -2834,7 +2833,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
                 return
             self._sync_after_asr = True
             self.sync_btn.setChecked(True)
-            self.sync_btn.setText("🔄 referans…")
+            self.sync_btn.setText("referans…")
             self.on_asr_clicked()                         # dil seçtirir, üretir; _asr_done sürdürür
             if self._asr_worker is None and self._sync_after_asr:
                 # üretim başlamadı: dil seçimi iptal / model yok / referans aradan belirdi
@@ -2875,13 +2874,13 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         w.cancelled.connect(self._sync_cancelled)
         self._sync_worker = w
         self.sync_btn.setChecked(True)
-        self.sync_btn.setText("🔄 … ✕")
-        self.status_label.setText("🔄 Senkron başlıyor…")
+        self.sync_btn.setText("… ✕")
+        self.status_label.setText("Senkron başlıyor…")
         w.start()
 
     def _sync_progress(self, pct, text):
-        self.sync_btn.setText(f"🔄 %{pct} ✕" if pct >= 0 else "🔄 … ✕")
-        self.status_label.setText("🔄 " + text)
+        self.sync_btn.setText(f"%{pct} ✕" if pct >= 0 else "… ✕")
+        self.status_label.setText("" + text)
 
     def _sync_cleanup(self):
         self._retire_worker(self._sync_worker)
@@ -2915,8 +2914,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             return
         if self._tr_worker is not None:                   # çeviri sürüyor -> İPTAL
             self._tr_worker.cancel()
-            self.tr_btn.setText("🌐 iptal…")
-            self.status_label.setText("🌐 İptal ediliyor…")
+            self.tr_btn.setText("iptal…")
+            self.status_label.setText("İptal ediliyor…")
             return
         if not self.current_path:
             self.status_label.setText("Önce bir dosya açın.")
@@ -2925,9 +2924,9 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
 
         all_src = LIVE.find_sources(self.current_path)
         if not all_src:
-            msg = ("Önce 🎙 düğmesiyle sesten altyazı oluşturulmalı."
+            msg = ("Önce 'Altyazı üret' düğmesiyle sesten altyazı oluşturulmalı."
                    if self._asr_worker is None else
-                   "Altyazı üretimi henüz bitmedi. Bitince 🌐 düğmesine tekrar basın.")
+                   "Altyazı üretimi henüz bitmedi. Bitince 'Çevir' düğmesine tekrar basın.")
             QMessageBox.information(self, "Kaynak altyazı yok", msg)
             self.tr_btn.setChecked(False)
             return
@@ -2981,15 +2980,15 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         if status == "down":
             QMessageBox.warning(self, "Ollama kapalı",
                                 "Çeviri için Ollama çalışıyor olmalı.\n\n"
-                                "Lütfen Ollama'yı açın, sonra 🌐 düğmesine tekrar basın.")
+                                "Lütfen Ollama'yı açın, sonra 'Çevir' düğmesine tekrar basın.")
             self.tr_btn.setChecked(False)
             return
         if status == "no_model":                          # sadece uyarı: indirmeyi kullanıcı yapar
             QMessageBox.warning(self, "Çeviri modeli yüklü değil",
                                 f"'{model}' Ollama'da yüklü değil.\n\n"
                                 f"Komut satırında şunu çalıştırın:\n\n    ollama pull {model}\n\n"
-                                "Bitince 🌐 düğmesine tekrar basın.\n"
-                                "(Yüklü olan başka bir boyutu 📦 penceresinden seçebilirsiniz.)")
+                                "Bitince 'Çevir' düğmesine tekrar basın.\n"
+                                "(Yüklü olan başka bir boyutu Araçlar > Model ayarları penceresinden seçebilirsiniz.)")
             self.tr_btn.setChecked(False)
             return
         self._start_translate(source, model, dst)
@@ -3006,17 +3005,17 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         w.cancelled.connect(self._tr_cancelled)
         self._tr_worker = w
         self.tr_btn.setChecked(True)
-        self.tr_btn.setText("🌐 … ✕")
+        self.tr_btn.setText("… ✕")
         self.status_label.setText(
-            f"🌐 Çeviri başlıyor: {LIVE.lang_label(lang)} → {LIVE.lang_label(dst)} "
+            f"Çeviri başlıyor: {LIVE.lang_label(lang)} → {LIVE.lang_label(dst)} "
             f"(TranslateGemma {self._tr_model_label})…")
         w.start()
 
     def _tr_progress(self, done, total):
         pct = int(100 * done / total) if total else 0
-        self.tr_btn.setText(f"🌐 %{pct} ✕")
+        self.tr_btn.setText(f"%{pct} ✕")
         self.status_label.setText(
-            f"🌐 {LIVE.lang_label(getattr(self, '_tr_dst', ''))} çeviri [{self._tr_model_label}]: {done}/{total} satır  (%{pct})")
+            f"{LIVE.lang_label(getattr(self, '_tr_dst', ''))} çeviri [{self._tr_model_label}]: {done}/{total} satır  (%{pct})")
 
     def _tr_live(self, path):
         """Yeni çevrilmiş satırlar geldi: altyazı izini ekle (ilk seferde) ya da yenile."""
@@ -3047,7 +3046,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.status_label.setText("Çeviri durdu.")
         if "Ollama" in msg:
             QMessageBox.warning(self, "Ollama kapalı",
-                                msg + "\n\nOllama'yı açıp 🌐 düğmesine tekrar basın.")
+                                msg + "\n\nOllama'yı açıp 'Çevir' düğmesine tekrar basın.")
         else:
             QMessageBox.warning(self, "Çeviri hatası", msg)
 
@@ -3079,7 +3078,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         target = (value / self.SEEK_RANGE) * duration
         text = f"{fmt_time(target)} / {fmt_time(duration)}"
         if not self.chk_trim.isChecked():
-            self.time_label.setText(text)
+            self.lbl_pos.setText(fmt_time(target))
+            self.time_label.setText(fmt_time(duration))
         self.fs_controls.time_label.setText(text)
         now = time.monotonic()
         if now - getattr(self, "_last_live_seek", 0.0) >= 0.08:
@@ -3147,7 +3147,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
                 self.trim_bar.set_duration(duration)
             self._update_trim_label()
         else:
-            self.time_label.setText(f"{fmt_time(current)} / {fmt_time(duration)}")
+            self.lbl_pos.setText(fmt_time(current))
+            self.time_label.setText(fmt_time(duration))
 
         try:
             self.play_btn.setText("▶" if self.player.pause else "⏸")
@@ -3213,15 +3214,16 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
 
     def toggle_fullscreen(self):
         chrome_widgets = (
-            self.top_bar_widget, self.controls_panel,
-            self.separator_line, self.edit_panel, self.status_label,
+            self.top_bar_widget, self.menu_bar, self.controls_panel,
+            self.status_bar,
         )
         if self.isFullScreen():
             self.showNormal()
             for w in chrome_widgets:
                 w.setVisible(True)
+            self.edit_panel.setVisible(self.btn_edit.isChecked())
         else:
-            for w in chrome_widgets:
+            for w in chrome_widgets + (self.edit_panel,):
                 w.setVisible(False)
             self.showFullScreen()
         self._cmp_after_fullscreen()
@@ -3281,6 +3283,10 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         ince bir boşluk bırakır - buradan tutup yeniden boyutlandırılabilir
         (bkz. CentralWidget). Büyütülmüş/tam ekranken boşluğa gerek yok,
         video kenara kadar dolsun diye 0'a çekiyoruz."""
+        self.video_border.setLineWidth(0 if self.isFullScreen() else 2)
+        self.video_border.setFrameStyle(
+            QFrame.NoFrame if self.isFullScreen() else QFrame.Panel | QFrame.Sunken)
+        self.central_widget.update()
         if self.isMaximized() or self.isFullScreen():
             self.main_layout.setContentsMargins(0, 0, 0, 0)
         else:
@@ -3317,10 +3323,10 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
     def changeEvent(self, event):
         if event.type() == event.WindowStateChange and hasattr(self, "btn_max"):
             if self.isMaximized():
-                self.btn_max.setText("❐")
+                self.btn_max.set_kind("restore")
                 self.btn_max.setToolTip("Eski Boyuta Getir")
             else:
-                self.btn_max.setText("▢")
+                self.btn_max.set_kind("max")
                 self.btn_max.setToolTip("Büyüt")
         if hasattr(self, "central_widget"):
             self._apply_content_margins()
@@ -3668,7 +3674,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             return
         start_s = self.trim_bar.start_seconds()
         end_s = self.trim_bar.end_seconds()
-        self.time_label.setText(f"✂ {fmt_time(start_s)} - {fmt_time(end_s)}")
+        self.lbl_pos.setText(fmt_time(start_s))
+        self.time_label.setText(fmt_time(end_s))
         self.lbl_trim_start.setText(fmt_time_hms(start_s))
         self.lbl_trim_end.setText(fmt_time_hms(end_s))
 
@@ -4206,41 +4213,6 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
 
 
 
-def apply_dark_theme(app: QApplication):
-    """Koyu gri tema. BİLİNÇLİ OLARAK setStyleSheet() KULLANMIYORUZ -
-    uygulama genelinde bir QSS, video_frame gibi native-gömülü widget'lara
-    da otomatik olarak "styled background" davranışı bulaştırır ve bu da
-    daha önce çözülen "video simsiyah" hatasını GERİ GETİRİR. QPalette ise
-    bu native/özel çizilen widget'lara hiç dokunmadan geri kalan tüm arayüzü
-    (butonlar, kutucuklar, etiketler, iletişim pencereleri) koyulaştırır."""
-    app.setStyle("Fusion")
-    # Yazı tipini sistemden almak yerine SABİTLE: Windows'taki "Ayarlar > Erişilebilirlik >
-    # Metin boyutu" kaydırıcısı Qt'ye büyük font olarak yansıyıp düğmeleri/yazıları bozuyordu.
-    _f = QFont(app.font())
-    if sys.platform == "win32":
-        _f.setFamily("Segoe UI")
-    _f.setPointSizeF(9.0)
-    app.setFont(_f)
-    palette = QPalette()
-    palette.setColor(QPalette.Window, QColor(43, 43, 43))
-    palette.setColor(QPalette.WindowText, QColor(255, 255, 255))
-    palette.setColor(QPalette.Base, QColor(30, 30, 30))
-    palette.setColor(QPalette.AlternateBase, QColor(53, 53, 53))
-    palette.setColor(QPalette.ToolTipBase, QColor(53, 53, 53))
-    palette.setColor(QPalette.ToolTipText, QColor(255, 255, 255))
-    palette.setColor(QPalette.Text, QColor(255, 255, 255))
-    palette.setColor(QPalette.Button, QColor(53, 53, 53))
-    palette.setColor(QPalette.ButtonText, QColor(255, 255, 255))
-    palette.setColor(QPalette.BrightText, QColor(255, 0, 0))
-    palette.setColor(QPalette.Link, QColor(100, 170, 255))
-    palette.setColor(QPalette.Highlight, QColor(65, 105, 190))
-    palette.setColor(QPalette.HighlightedText, QColor(255, 255, 255))
-    palette.setColor(QPalette.Disabled, QPalette.Text, QColor(120, 120, 120))
-    palette.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(120, 120, 120))
-    palette.setColor(QPalette.Disabled, QPalette.WindowText, QColor(120, 120, 120))
-    app.setPalette(palette)
-
-
 def main():
     # Windows görev çubuğunda uygulamanın KENDİ simgesiyle ve ayrı bir
     # uygulama olarak görünmesi için (aksi halde python/genel grup altında
@@ -4269,7 +4241,7 @@ def main():
 
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(resource_path("icon.ico")))
-    apply_dark_theme(app)
+    win98.apply_theme(app)
 
     # Komut satırı: [video] [--new-window] [--stream URL [--referer R] [--ua UA]]
     # --new-window: tek-örnek kontrolünü atlar (kayıt sürerken açılan ayrı pencere).

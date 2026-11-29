@@ -26,9 +26,9 @@ from urllib.parse import urlparse, urljoin
 
 from PyQt5.QtCore import (Qt, QTimer, QProcess, QSettings, QStandardPaths, QUrl,
                           QObject, pyqtSignal, QRegExp)
-from PyQt5.QtGui import QDesktopServices, QRegExpValidator
+from PyQt5.QtGui import QDesktopServices, QRegExpValidator, QColor, QPalette
 from PyQt5.QtWidgets import (
-    QApplication, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
+    QFrame, QApplication, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QLineEdit, QPushButton, QMenu, QFileDialog, QMessageBox, QActionGroup,
     QWidget,
 )
@@ -65,7 +65,7 @@ class StreamUrlDialog(QDialog):
         self.url_edit.setPlaceholderText("https://.../playlist.m3u8")
         self.url_edit.setClearButtonEnabled(True)
         row.addWidget(self.url_edit, 1)
-        btn_paste = QPushButton("📋 Yapıştır")
+        btn_paste = QPushButton("Yapıştır")
         btn_paste.clicked.connect(self._paste)
         row.addWidget(btn_paste)
         lay.addLayout(row)
@@ -417,11 +417,12 @@ class LiveStreamMixin:
 
     # ------------------------------------------------------------ arayüz
     def _ls_build_top_buttons(self, top_bar):
-        self.btn_url = QPushButton("🔗")
-        self.btn_url.setFixedWidth(40)
+        self.btn_url = QPushButton("Link")
+        self.btn_url.setFixedSize(52, 25)
         self.btn_url.setToolTip("Canlı yayın linki aç (m3u8)")
 
-        self.btn_rec = QPushButton("●")
+        self.btn_rec = QPushButton("● Kayıt")
+        self.btn_rec.setFixedSize(78, 25)
         self.btn_rec.setToolTip(
             "Kayıt (canlı yayını olduğu gibi, yeniden kodlamadan kaydeder)\n"
             "Basınca başlar, tekrar basınca durur.\n"
@@ -431,7 +432,7 @@ class LiveStreamMixin:
         # Başlangıç saati (isteğe bağlı). Boşsa ● hemen kaydeder. Hiçbir yere
         # kaydedilmez: program her açıldığında boş gelir.
         self.edt_rec_time = QLineEdit("")
-        self.edt_rec_time.setFixedWidth(72)
+        self.edt_rec_time.setFixedSize(60, 23)
         self.edt_rec_time.setMaxLength(8)
         self.edt_rec_time.setAlignment(Qt.AlignCenter)
         self.edt_rec_time.setPlaceholderText("SS:DD")
@@ -443,12 +444,14 @@ class LiveStreamMixin:
             "Boşsa ● basınca kayıt hemen başlar.")
 
         self.lbl_rec = QLabel("")
-        self.lbl_rec.setStyleSheet("color:#ff5a50;font-weight:bold;padding-left:8px;")
+        self.lbl_rec.setFrameStyle(QFrame.Panel | QFrame.Sunken)
+        self.lbl_rec.setMargin(2)
+        self.lbl_rec.setStyleSheet("color:#a00000;font-weight:bold;")
+        self.lbl_rec.hide()          # yalnızca yazı varken görünür
 
         top_bar.addWidget(self.btn_url)
         top_bar.addWidget(self.btn_rec)
         top_bar.addWidget(self.edt_rec_time)
-        top_bar.addWidget(self.lbl_rec)
         self._ls_style_rec(False)
         for w in (self.btn_url, self.btn_rec):
             w.setFocusPolicy(Qt.NoFocus)
@@ -460,32 +463,28 @@ class LiveStreamMixin:
         self.edt_rec_time.returnPressed.connect(self.toggle_record)
         self.btn_rec.customContextMenuRequested.connect(self._ls_rec_menu)
 
+    def _ls_rec_look(self, text, color):
+        """Kayıt düğmesinin yazısı ve rengi (boyu hiç değişmez)."""
+        self.btn_rec.setText(text)
+        pal = QApplication.palette()
+        pal.setColor(QPalette.ButtonText, QColor(color))
+        self.btn_rec.setPalette(pal)
+
+    def _ls_set_rec_info(self, text):
+        self.lbl_rec.setText(text)
+        self.lbl_rec.setVisible(bool(text))
+
     def _ls_style_sched(self):
-        self.btn_rec.setText("⏳ BEKLİYOR")
-        self.btn_rec.setMinimumWidth(104)
-        self.btn_rec.setMaximumWidth(16777215)
-        self.btn_rec.setStyleSheet(
-            "QPushButton{background:#c77700;color:white;font-weight:bold;"
-            "border:none;border-radius:4px;padding:4px 10px;}"
-            "QPushButton:hover{background:#e08a00;}")
+        self._ls_rec_look("Bekliyor", "#8a4b00")
+        self.btn_rec.setDown(False)
         self.edt_rec_time.setEnabled(False)
 
     def _ls_style_rec(self, recording, blink=False):
         self.edt_rec_time.setEnabled(not recording)
         if not recording:
-            self.btn_rec.setText("●")
-            self.btn_rec.setFixedWidth(40)
-            self.btn_rec.setStyleSheet(
-                "QPushButton{color:#ff3b30;font-size:16px;font-weight:bold;}"
-                "QPushButton:hover{background:#4a4a4a;}")
+            self._ls_rec_look("● Kayıt", "#a00000")
         else:
-            self.btn_rec.setText("■ KAYIT")
-            self.btn_rec.setMinimumWidth(84)
-            self.btn_rec.setMaximumWidth(16777215)
-            bg = "#ff3b30" if blink else "#b3261e"
-            self.btn_rec.setStyleSheet(
-                f"QPushButton{{background:{bg};color:white;font-weight:bold;"
-                "border:none;border-radius:4px;padding:4px 10px;}")
+            self._ls_rec_look("■ KAYIT", "#ff0000" if blink else "#600000")
 
     # ------------------------------------------------------------ yayın aç
     def open_stream_dialog(self):
@@ -575,7 +574,7 @@ class LiveStreamMixin:
 
         host = urlparse(url).netloc or url
         self.play_btn.setText("⏸")
-        self.setWindowTitle(f"UHF - 🔴 CANLI  {host}")
+        self.setWindowTitle(f"UHF - CANLI  {host}")
         self._refresh_live_buttons()
         self._apply_subtitle_live(self.sub_scale, self.sub_pos)
         self._apply_rotation_to_player()
@@ -626,7 +625,7 @@ class LiveStreamMixin:
                 except Exception:
                     pass
                 self._ls_set_msg("Yayın sona erdi ya da bağlantı kurulamıyor. "
-                                 "Tekrar denemek için 🔗 ile linki yeniden aç.")
+                                 "Tekrar denemek için Link ile linki yeniden aç.")
                 return True
             self._ls_reloads += 1
             self._ls_last_reload = now
@@ -689,7 +688,7 @@ class LiveStreamMixin:
             return
         if not self._stream_url:
             self.status_label.setText(
-                "Önce 🔗 düğmesiyle bir canlı yayın linki aç, sonra ● ile kaydet.")
+                "Önce Link düğmesiyle bir canlı yayın linki aç, sonra Kayıt ile kaydet.")
             return
         txt = self.edt_rec_time.text().strip()
         if txt:
@@ -751,7 +750,7 @@ class LiveStreamMixin:
             "Basınca başlar, tekrar basınca durur.\n"
             "Yanındaki kutuya saat yazarsan o saatte otomatik başlar.\n"
             "Sağ tık: kayıt klasörü ve biçim")
-        self.lbl_rec.setText("")
+        self._ls_set_rec_info("")
         if msg:
             self.status_label.setText("Zamanlı kayıt iptal edildi.")
 
@@ -763,7 +762,7 @@ class LiveStreamMixin:
         remaining = (target - datetime.now()).total_seconds()
         if remaining > 0:
             day = "" if target.date() == datetime.now().date() else " (yarın)"
-            self.lbl_rec.setText(f"{target:%H:%M:%S}{day} · kalan {_fmt_hms(remaining)}")
+            self._ls_set_rec_info(f"{target:%H:%M:%S}{day} · kalan {_fmt_hms(remaining)}")
             return
         # zaman geldi
         self._ls_cancel_schedule(msg=False)
@@ -852,7 +851,7 @@ class LiveStreamMixin:
         self._rec_quiet = False
         self._rec_blink = True
         self._ls_style_rec(True, True)
-        self.lbl_rec.setText("00:00:00 · 0 B")
+        self._ls_set_rec_info("00:00:00 · 0 B")
         self._rec_timer.start()
         self.status_label.setText(f"Kayıt başladı: {path}")
 
@@ -879,7 +878,7 @@ class LiveStreamMixin:
         self._rec_quiet = False
         self._rec_blink = True
         self._ls_style_rec(True, True)
-        self.lbl_rec.setText("00:00:00 · 0 B")
+        self._ls_set_rec_info("00:00:00 · 0 B")
         self._rec_timer.start()
         self.status_label.setText("Kayıt başladı (yerleşik indirici, en yüksek kalite)…")
         rec.start()
@@ -899,7 +898,7 @@ class LiveStreamMixin:
         self._rec_dl = None
         self._rec_timer.stop()
         self._ls_style_rec(False)
-        self.lbl_rec.setText("")
+        self._ls_set_rec_info("")
         quiet = self._rec_quiet
         stopped_by_user = self._rec_stopping
         self._rec_stopping = False
@@ -921,7 +920,7 @@ class LiveStreamMixin:
                     return
                 hint = ""
                 if "403" in detail or "401" in detail:
-                    hint = ("\n\nİpucu: 🔗 penceresinde 'Gelişmiş' bölümüne Referer "
+                    hint = ("\n\nİpucu: Link penceresinde 'Gelişmiş' bölümüne Referer "
                             "(yayının bulunduğu site adresi) ve User-Agent yaz.")
                 elif reason == "desteklenmiyor":
                     hint = ("\n\nİpucu: Sağ tık menüsünden 'Yerleşik indirici' seçeneğini "
@@ -951,14 +950,14 @@ class LiveStreamMixin:
             if self._rec_stopping:
                 return
             self._rec_stopping = True
-            self.lbl_rec.setText("Kayıt kapatılıyor…")
+            self._ls_set_rec_info("Kayıt kapatılıyor…")
             self._rec_dl.stop()
             return
         proc = self._rec_proc
         if proc is None or self._rec_stopping:
             return
         self._rec_stopping = True
-        self.lbl_rec.setText("Kayıt kapatılıyor…")
+        self._ls_set_rec_info("Kayıt kapatılıyor…")
         try:
             proc.write(b"q")
             proc.closeWriteChannel()
@@ -1005,7 +1004,7 @@ class LiveStreamMixin:
             except OSError:
                 pass
         elapsed = time.monotonic() - getattr(self, "_rec_t0", self._rec_started)
-        self.lbl_rec.setText(f"{_fmt_hms(elapsed)} · {_fmt_size(size)}")
+        self._ls_set_rec_info(f"{_fmt_hms(elapsed)} · {_fmt_size(size)}")
         self._rec_blink = not self._rec_blink
         self._ls_style_rec(True, self._rec_blink)
 
@@ -1026,7 +1025,7 @@ class LiveStreamMixin:
         self._rec_proc = None
         self._rec_timer.stop()
         self._ls_style_rec(False)
-        self.lbl_rec.setText("")
+        self._ls_set_rec_info("")
         quiet = self._rec_quiet
         stopped_by_user = self._rec_stopping
         self._rec_stopping = False
@@ -1048,7 +1047,7 @@ class LiveStreamMixin:
             log = self._rec_log
             hint = ""
             if "403" in log or "401" in log:
-                hint = ("\n\nİpucu: 🔗 penceresinde 'Gelişmiş' bölümüne Referer "
+                hint = ("\n\nİpucu: Link penceresinde 'Gelişmiş' bölümüne Referer "
                         "(yayının bulunduğu site adresi) ve User-Agent yaz.")
             elif "404" in log:
                 hint = "\n\nİpucu: Link süresi dolmuş olabilir, taze bir link al."
@@ -1076,8 +1075,8 @@ class LiveStreamMixin:
         m = QMenu(self)
         info = m.addAction(self._ls_rec_dir())
         info.setEnabled(False)
-        a_pick = m.addAction("📁 Kayıt klasörünü seç…")
-        a_open = m.addAction("📂 Kayıt klasörünü aç")
+        a_pick = m.addAction("Kayıt klasörünü seç…")
+        a_open = m.addAction("Kayıt klasörünü aç")
         m.addSeparator()
         fm = m.addMenu("Kayıt biçimi")
         grp = QActionGroup(m)
@@ -1209,7 +1208,7 @@ class LiveStreamMixin:
             QMessageBox.warning(
                 self, "Zamanlı kayıt bekliyor",
                 "Zamanlı kayıt bekliyor, program kapatılırsa kayıt başlamaz.\n\n"
-                "Kapatmak için önce ⏳ BEKLİYOR düğmesine basıp zamanlı kaydı iptal et.")
+                "Kapatmak için önce Bekliyor düğmesine basıp zamanlı kaydı iptal et.")
         return False
 
     def _ls_shutdown(self):

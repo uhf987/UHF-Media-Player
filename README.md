@@ -119,7 +119,7 @@ Programı başka bilgisayara taşımak bu dosyaları taşımaz; her kullanıcı 
 
 ## Exe oluşturma (PyInstaller)
 
-`video_studio_player.py`, `live_stream.py` ve `live_subtitle.py` aynı klasörde olmalıdır.
+`video_studio_player.py`, `win98.py` (Windows 98 görünümü), `live_stream.py` ve `live_subtitle.py` aynı klasörde olmalıdır.
 
 ```bash
 pyinstaller --onedir --windowed --noupx --name UHF --icon=icon.ico --add-data "icon.ico;." video_studio_player.py

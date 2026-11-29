@@ -14,7 +14,7 @@ live_subtitle.py  -  Video Stüdyo & Oynatıcı için "Sesten altyazı" + "Canl�
 Gereksinimler:  pip install faster-whisper requests      (PyQt5 zaten kurulu)
                 Ollama (https://ollama.com) açık olmalı. TranslateGemma'yı Ollama ile
                 kendiniz yüklersiniz (uygulama indirmez):  ollama pull translategemma:12b
-                Whisper modelleri oynatıcıdaki 📦 Model Ayarları penceresinden indirilir.
+                Whisper modelleri oynatıcıdaki Araçlar > Model ayarları penceresinden indirilir.
 
 Bu modül Qt'ye bağımlı iş parçacığı sınıfları (…Worker) ile Qt'siz saf mantığı
 (SRT, cümle birleştirme, bölme, çeviri istemi) bir arada tutar.
@@ -1193,7 +1193,7 @@ def xxl_model_args(exe, model_path):
         return os.path.dirname(alt), base
     raise RuntimeError(
         f"'{base}' modeli faster-whisper-xxl'in beklediği klasör düzeninde değil.\n"
-        "📦 Model Ayarları'ndan Subtitle Edit'ten gelen bir model "
+        "Araçlar > Model ayarları'ndan Subtitle Edit'ten gelen bir model "
         "(ör. 'Subtitle Edit: faster-whisper-large-v3') seçin.")
 
 
@@ -1333,7 +1333,7 @@ class TranscribeWorker(QThread):
                 self.finished_ok.emit(path, lang)
                 return
             if not self.model_path or not os.path.isdir(self.model_path):
-                self.failed.emit("Whisper modeli bulunamadı. 📦 Model Ayarları'ndan indirin.")
+                self.failed.emit("Whisper modeli bulunamadı. Araçlar > Model ayarları'ndan indirin.")
                 return
             # 1) Python içi faster-whisper; 2) olmazsa Subtitle Edit'in faster-whisper-xxl programı
             WhisperModel, xxl = None, None
