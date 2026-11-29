@@ -17,6 +17,7 @@ açar). Oynatıcıyı kapatırsan önce kaydı durdurup durdurmayacağını sora
 
 import os
 import re
+import sys
 import threading
 import time
 import urllib.request
@@ -475,6 +476,11 @@ class LiveStreamMixin:
         self.open_stream(url, referer, ua)
 
     def open_stream(self, url, referer="", ua=""):
+        # Kayıt sürerken yeni yayın bu pencereyi ELE GEÇİRMESİN: ayrı pencerede aç.
+        if self._ls_divert_to_new_window(
+                ["--stream", url] + (["--referer", referer] if referer else [])
+                + (["--ua", ua] if ua else []), "Yeni yayın"):
+            return
         if self.player is None:
             QMessageBox.information(self, "Hazır değil",
                                     "Oynatıcı henüz hazır değil, bir saniye sonra tekrar dene.")
@@ -990,17 +996,94 @@ class LiveStreamMixin:
         elif chosen in fmt_actions:
             s.setValue("rec/fmt", fmt_actions[chosen])
 
+    # ------------------------------------------------------------ ayrı pencere
+    def _ls_spawn_window(self, args):
+        """Programın bağımsız YENİ bir penceresini (ayrı işlem) başlatır.
+
+        --new-window: tek-örnek kontrolünü atlar, böylece yeni video bu pencereye
+        yönlendirilmez ve kayıt yapan pencere olduğu gibi kalır.
+        Başarılıysa Popen, değilse None döner. Çıktısı %TEMP%\\uhf_yeni_pencere.log'a yazılır.
+        """
+        main_mod = sys.modules.get("__main__")
+        compiled = bool(getattr(sys, "frozen", False)) or hasattr(main_mod, "__compiled__")
+        if compiled:
+            # PyInstaller / Nuitka: programın kendisi (exe) doğrudan çalıştırılır
+            prog = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(sys.argv[0])
+            cmd = [prog]
+            workdir = os.path.dirname(prog)
+        else:
+            script = os.path.abspath(getattr(main_mod, "__file__", None) or sys.argv[0])
+            exe = sys.executable
+            if sys.platform == "win32" and exe.lower().endswith("pythonw.exe"):
+                pass
+            cmd = [exe, script]
+            workdir = os.path.dirname(script)
+        cmd += ["--new-window"] + [str(a) for a in args]
+        try:
+            import subprocess, tempfile
+            logp = os.path.join(tempfile.gettempdir(), "uhf_yeni_pencere.log")
+            self._ls_child_log = logp
+            lf = open(logp, "wb")
+            kw = {}
+            if sys.platform == "win32":
+                kw["creationflags"] = 0x00000008 | 0x00000200   # DETACHED_PROCESS | NEW_PROCESS_GROUP
+            else:
+                kw["start_new_session"] = True
+            child = subprocess.Popen(cmd, cwd=workdir, stdin=subprocess.DEVNULL,
+                                     stdout=lf, stderr=lf, close_fds=True, **kw)
+            lf.close()
+            print("[pencere] başlatıldı:", cmd)
+            return child
+        except Exception as e:
+            print("[pencere] yeni pencere açılamadı:", e, "|", cmd)
+            self._ls_child_err = str(e)
+            return None
+
+    def _ls_divert_to_new_window(self, args, what="Yeni video"):
+        """Kayıt sürüyorsa isteği yeni pencerede açar ve True döner (bu pencere
+        dokunulmaz: canlı yayın oynamaya, kayıt sürmeye devam eder)."""
+        if not self._ls_recording():
+            return False
+        self._ls_child_err = ""
+        child = self._ls_spawn_window(args)
+        if child is None:
+            self.status_label.setText(
+                f"{what} ayrı pencerede açılamadı ({self._ls_child_err}). "
+                "Kayıt sürdüğü için bu pencere değiştirilmedi.")
+            return True
+        self.status_label.setText(
+            f"{what} ayrı pencerede açılıyor… (bu pencerede kayıt sürüyor)")
+
+        def _check(c=child):
+            if c.poll() is None:
+                self.status_label.setText(
+                    f"{what} ayrı pencerede açıldı — bu pencerede kayıt sürüyor.")
+                return
+            tail = ""
+            try:
+                with open(self._ls_child_log, "rb") as f:
+                    tail = f.read()[-1200:].decode("utf-8", "replace").strip()
+            except Exception:
+                pass
+            self.status_label.setText(f"{what} ayrı pencerede açılamadı (işlem hemen kapandı).")
+            QMessageBox.warning(
+                self, "Yeni pencere açılamadı",
+                "Yeni pencere başlatıldı ama hemen kapandı. Kayıt etkilenmedi.\n\n"
+                + (tail or "(hata mesajı yok)")
+                + f"\n\nKayıt dosyası: {self._ls_child_log}")
+        QTimer.singleShot(2500, _check)
+        return True
+
     # ------------------------------------------------------------ kapanış
     def _ls_confirm_close(self):
+        """Kayıt sürerken pencere KAPATILAMAZ; önce ■ ile kaydı durdurmak gerekir."""
         if not self._ls_recording():
             return True
-        r = QMessageBox.question(
-            self, "Kayıt sürüyor", "Kayıt devam ediyor. Durdurup çıkılsın mı?",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if r != QMessageBox.Yes:
-            return False
-        self._ls_shutdown()
-        return True
+        QMessageBox.warning(
+            self, "Kayıt sürüyor",
+            "Kayıt devam ediyor, bu yüzden program kapatılamaz.\n\n"
+            "Kapatmak için önce ■ KAYIT düğmesine basıp kaydı durdur.")
+        return False
 
     def _ls_shutdown(self):
         dl = self._rec_dl

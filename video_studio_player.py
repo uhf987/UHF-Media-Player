@@ -2381,6 +2381,10 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
     def open_file(self, path):
         if not os.path.isfile(path):
             return
+        # Canlı yayın kaydedilirken video bu pencereyi ELE GEÇİRMESİN:
+        # ayrı bir pencerede aç, burada yayın ve kayıt olduğu gibi sürsün.
+        if self._ls_divert_to_new_window([path], "Video"):
+            return
         if self.player is None:
             # mpv henüz kurulmadı (çok nadir bir zamanlama durumu) - dosyayı
             # kaydedip mpv hazır olur olmaz otomatik açacağız.
@@ -3649,7 +3653,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             self.film_end.update()
 
     def closeEvent(self, event):
-        if not self._ls_confirm_close():      # kayıt sürüyorsa sor
+        if not self._ls_confirm_close():      # kayıt sürüyorsa kapatmaya izin verme
             event.ignore()
             return
         self._cmp_shutdown()
@@ -4267,9 +4271,28 @@ def main():
     app.setWindowIcon(QIcon(resource_path("icon.ico")))
     apply_dark_theme(app)
 
+    # Komut satırı: [video] [--new-window] [--stream URL [--referer R] [--ua UA]]
+    # --new-window: tek-örnek kontrolünü atlar (kayıt sürerken açılan ayrı pencere).
     candidate = None
-    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
-        candidate = sys.argv[1]
+    standalone = False
+    s_url = s_ref = s_ua = ""
+    _argv = sys.argv[1:]
+    _i = 0
+    while _i < len(_argv):
+        _a = _argv[_i]
+        if _a == "--new-window":
+            standalone = True
+        elif _a in ("--stream", "--referer", "--ua") and _i + 1 < len(_argv):
+            _i += 1
+            if _a == "--stream":
+                s_url = _argv[_i]
+            elif _a == "--referer":
+                s_ref = _argv[_i]
+            else:
+                s_ua = _argv[_i]
+        elif candidate is None and os.path.isfile(_a):
+            candidate = _a
+        _i += 1
 
     # --- Tek örnek (single instance) kontrolü ---------------------------
     # Video dosyaları bu uygulamayla ilişkilendirildiğinde, kullanıcı her
@@ -4278,8 +4301,9 @@ def main():
     # ona bir yerel soket üzerinden iletip HEMEN kendi kapanır; böylece
     # hep TEK pencere kalır ve yeni video o pencerenin ÜZERİNE açılır.
     probe_sock = QLocalSocket()
-    probe_sock.connectToServer(SINGLE_INSTANCE_KEY)
-    if probe_sock.waitForConnected(200):
+    if not standalone:
+        probe_sock.connectToServer(SINGLE_INSTANCE_KEY)
+    if not standalone and probe_sock.waitForConnected(200):
         payload = candidate if candidate else "__FOCUS__"
         probe_sock.write(payload.encode("utf-8"))
         probe_sock.flush()
@@ -4299,9 +4323,12 @@ def main():
     # (yeni video çift tıklamalarını) dinlemek için yerel sunucuyu kur.
     # removeServer(): önceki bir çökme yüzünden isim kalıntısı kalmışsa
     # temizler; aksi halde listen() sessizce başarısız olabilir.
-    QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+    # (Ayrı pencere --new-window ile açıldıysa sunucu KURULMAZ: aksi halde
+    # kayıt yapan asıl pencerenin yerel soketini çalardı.)
     server = QLocalServer()
-    server.listen(SINGLE_INSTANCE_KEY)
+    if not standalone:
+        QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+        server.listen(SINGLE_INSTANCE_KEY)
 
     def _handle_new_connection():
         client = server.nextPendingConnection()
@@ -4326,6 +4353,18 @@ def main():
     # açmazsak pencere açılır ama hiçbir video yüklenmez.
     if candidate:
         win.open_file(candidate)
+
+    if s_url:
+        # mpv biraz geç kurulabilir: hazır olunca yayını aç.
+        _tries = [0]
+
+        def _open_stream_when_ready():
+            if win.player is None and _tries[0] < 50:
+                _tries[0] += 1
+                QTimer.singleShot(200, _open_stream_when_ready)
+            else:
+                win.open_stream(s_url, s_ref, s_ua)
+        QTimer.singleShot(200, _open_stream_when_ready)
 
     sys.exit(app.exec_())
 
