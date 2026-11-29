@@ -21,12 +21,12 @@ import sys
 import threading
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import urlparse, urljoin
 
 from PyQt5.QtCore import (Qt, QTimer, QProcess, QSettings, QStandardPaths, QUrl,
-                          QObject, pyqtSignal)
-from PyQt5.QtGui import QDesktopServices
+                          QObject, pyqtSignal, QRegExp)
+from PyQt5.QtGui import QDesktopServices, QRegExpValidator
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QLineEdit, QPushButton, QMenu, QFileDialog, QMessageBox, QActionGroup,
@@ -406,6 +406,11 @@ class LiveStreamMixin:
         self._rec_timer = QTimer(self)
         self._rec_timer.setInterval(1000)
         self._rec_timer.timeout.connect(self._ls_rec_tick)
+        # zamanlı kayıt (saat girilip ● basılınca): hedef an, Windows saatine göre
+        self._sched_target = None
+        self._sched_timer = QTimer(self)
+        self._sched_timer.setInterval(500)
+        self._sched_timer.timeout.connect(self._ls_sched_tick)
 
     def _ls_settings(self):
         return QSettings("UHF", "UHF")
@@ -423,22 +428,50 @@ class LiveStreamMixin:
             "Sağ tık: kayıt klasörü ve biçim")
         self.btn_rec.setContextMenuPolicy(Qt.CustomContextMenu)
 
+        # Başlangıç saati (isteğe bağlı). Boşsa ● hemen kaydeder. Hiçbir yere
+        # kaydedilmez: program her açıldığında boş gelir.
+        self.edt_rec_time = QLineEdit("")
+        self.edt_rec_time.setFixedWidth(72)
+        self.edt_rec_time.setMaxLength(8)
+        self.edt_rec_time.setAlignment(Qt.AlignCenter)
+        self.edt_rec_time.setPlaceholderText("SS:DD")
+        self.edt_rec_time.setValidator(
+            QRegExpValidator(QRegExp(r"^\d{0,2}([:.]\d{0,2}([:.]\d{0,2})?)?$"), self))
+        self.edt_rec_time.setToolTip(
+            "Kayıt başlangıç saati (Windows saatine göre), örn. 21:30 veya 21:30:15\n"
+            "Doluysa ● düğmesine basınca kayıt o saatte otomatik başlar.\n"
+            "Boşsa ● basınca kayıt hemen başlar.")
+
         self.lbl_rec = QLabel("")
         self.lbl_rec.setStyleSheet("color:#ff5a50;font-weight:bold;padding-left:8px;")
 
         top_bar.addWidget(self.btn_url)
         top_bar.addWidget(self.btn_rec)
+        top_bar.addWidget(self.edt_rec_time)
         top_bar.addWidget(self.lbl_rec)
         self._ls_style_rec(False)
         for w in (self.btn_url, self.btn_rec):
             w.setFocusPolicy(Qt.NoFocus)
+        self.edt_rec_time.setFocusPolicy(Qt.ClickFocus)   # kısayol tuşlarını yutmasın
 
     def _ls_connect_signals(self):
         self.btn_url.clicked.connect(self.open_stream_dialog)
         self.btn_rec.clicked.connect(self.toggle_record)
+        self.edt_rec_time.returnPressed.connect(self.toggle_record)
         self.btn_rec.customContextMenuRequested.connect(self._ls_rec_menu)
 
+    def _ls_style_sched(self):
+        self.btn_rec.setText("⏳ BEKLİYOR")
+        self.btn_rec.setMinimumWidth(104)
+        self.btn_rec.setMaximumWidth(16777215)
+        self.btn_rec.setStyleSheet(
+            "QPushButton{background:#c77700;color:white;font-weight:bold;"
+            "border:none;border-radius:4px;padding:4px 10px;}"
+            "QPushButton:hover{background:#e08a00;}")
+        self.edt_rec_time.setEnabled(False)
+
     def _ls_style_rec(self, recording, blink=False):
+        self.edt_rec_time.setEnabled(not recording)
         if not recording:
             self.btn_rec.setText("●")
             self.btn_rec.setFixedWidth(40)
@@ -643,7 +676,14 @@ class LiveStreamMixin:
     def _ls_recording(self):
         return self._rec_proc is not None or self._rec_dl is not None
 
+    def _ls_busy(self):
+        """Kayıt sürüyor VEYA zamanlı kayıt bekliyor."""
+        return self._ls_recording() or self._sched_target is not None
+
     def toggle_record(self):
+        if self._sched_target is not None:      # bekleyen zamanlı kaydı iptal et
+            self._ls_cancel_schedule()
+            return
         if self._ls_recording():
             self.stop_record()
             return
@@ -651,6 +691,87 @@ class LiveStreamMixin:
             self.status_label.setText(
                 "Önce 🔗 düğmesiyle bir canlı yayın linki aç, sonra ● ile kaydet.")
             return
+        txt = self.edt_rec_time.text().strip()
+        if txt:
+            self._ls_schedule_record(txt)
+            return
+        self.start_record()
+
+    # ------------------------------------------------------------ zamanlı kayıt
+    @staticmethod
+    def _ls_parse_clock(txt):
+        """'21:30', '21.30', '21:30:15' -> (s, d, sn) ya da None."""
+        m = re.fullmatch(r"(\d{1,2})[:.](\d{1,2})(?:[:.](\d{1,2}))?", txt.strip())
+        if not m:
+            return None
+        h, mi, se = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+        if h > 23 or mi > 59 or se > 59:
+            return None
+        return h, mi, se
+
+    def _ls_schedule_record(self, txt):
+        t = self._ls_parse_clock(txt)
+        if t is None:
+            QMessageBox.warning(
+                self, "Geçersiz saat",
+                "Saati SS:DD (örn. 21:30) ya da SS:DD:SN (örn. 21:30:15) biçiminde gir.\n"
+                "Hemen kaydetmek için kutuyu boş bırak.")
+            return
+        now = datetime.now()                       # Windows (yerel) saati
+        target = now.replace(hour=t[0], minute=t[1], second=t[2], microsecond=0)
+        if target <= now:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Question)
+            box.setWindowTitle("Saat geçti")
+            box.setText(f"{target:%H:%M:%S} bugün için geçti (şu an {now:%H:%M:%S}).")
+            b_now = box.addButton("Hemen başlat", QMessageBox.AcceptRole)
+            b_tom = box.addButton("Yarın başlat", QMessageBox.AcceptRole)
+            box.addButton("Vazgeç", QMessageBox.RejectRole)
+            box.exec_()
+            clicked = box.clickedButton()
+            if clicked is b_now:
+                self.edt_rec_time.clear()
+                self.start_record()
+                return
+            if clicked is not b_tom:
+                return
+            target += timedelta(days=1)
+        self._sched_target = target
+        self._ls_style_sched()
+        self.btn_rec.setToolTip("Zamanlı kayıt bekliyor — iptal etmek için tıkla")
+        self._sched_timer.start()
+        self._ls_sched_tick()
+
+    def _ls_cancel_schedule(self, msg=True):
+        self._sched_timer.stop()
+        self._sched_target = None
+        self._ls_style_rec(False)
+        self.btn_rec.setToolTip(
+            "Kayıt (canlı yayını olduğu gibi, yeniden kodlamadan kaydeder)\n"
+            "Basınca başlar, tekrar basınca durur.\n"
+            "Yanındaki kutuya saat yazarsan o saatte otomatik başlar.\n"
+            "Sağ tık: kayıt klasörü ve biçim")
+        self.lbl_rec.setText("")
+        if msg:
+            self.status_label.setText("Zamanlı kayıt iptal edildi.")
+
+    def _ls_sched_tick(self):
+        target = self._sched_target
+        if target is None:
+            self._sched_timer.stop()
+            return
+        remaining = (target - datetime.now()).total_seconds()
+        if remaining > 0:
+            day = "" if target.date() == datetime.now().date() else " (yarın)"
+            self.lbl_rec.setText(f"{target:%H:%M:%S}{day} · kalan {_fmt_hms(remaining)}")
+            return
+        # zaman geldi
+        self._ls_cancel_schedule(msg=False)
+        self.edt_rec_time.clear()
+        if not self._stream_url:
+            self.status_label.setText("Zamanlı kayıt başlatılamadı: açık bir canlı yayın yok.")
+            return
+        self.status_label.setText("Zamanlı kayıt başlıyor…")
         self.start_record()
 
     def start_record(self, keep_restarts=False):
@@ -1042,22 +1163,22 @@ class LiveStreamMixin:
     def _ls_divert_to_new_window(self, args, what="Yeni video"):
         """Kayıt sürüyorsa isteği yeni pencerede açar ve True döner (bu pencere
         dokunulmaz: canlı yayın oynamaya, kayıt sürmeye devam eder)."""
-        if not self._ls_recording():
+        if not self._ls_busy():
             return False
         self._ls_child_err = ""
         child = self._ls_spawn_window(args)
         if child is None:
             self.status_label.setText(
                 f"{what} ayrı pencerede açılamadı ({self._ls_child_err}). "
-                "Kayıt sürdüğü için bu pencere değiştirilmedi.")
+                "Kayıt/zamanlı kayıt için bu pencere değiştirilmedi.")
             return True
         self.status_label.setText(
-            f"{what} ayrı pencerede açılıyor… (bu pencerede kayıt sürüyor)")
+            f"{what} ayrı pencerede açılıyor… (bu pencerede kayıt/zamanlı kayıt sürüyor)")
 
         def _check(c=child):
             if c.poll() is None:
                 self.status_label.setText(
-                    f"{what} ayrı pencerede açıldı — bu pencerede kayıt sürüyor.")
+                    f"{what} ayrı pencerede açıldı — bu pencerede kayıt/zamanlı kayıt sürüyor.")
                 return
             tail = ""
             try:
@@ -1077,15 +1198,23 @@ class LiveStreamMixin:
     # ------------------------------------------------------------ kapanış
     def _ls_confirm_close(self):
         """Kayıt sürerken pencere KAPATILAMAZ; önce ■ ile kaydı durdurmak gerekir."""
-        if not self._ls_recording():
+        if not self._ls_busy():
             return True
-        QMessageBox.warning(
-            self, "Kayıt sürüyor",
-            "Kayıt devam ediyor, bu yüzden program kapatılamaz.\n\n"
-            "Kapatmak için önce ■ KAYIT düğmesine basıp kaydı durdur.")
+        if self._ls_recording():
+            QMessageBox.warning(
+                self, "Kayıt sürüyor",
+                "Kayıt devam ediyor, bu yüzden program kapatılamaz.\n\n"
+                "Kapatmak için önce ■ KAYIT düğmesine basıp kaydı durdur.")
+        else:
+            QMessageBox.warning(
+                self, "Zamanlı kayıt bekliyor",
+                "Zamanlı kayıt bekliyor, program kapatılırsa kayıt başlamaz.\n\n"
+                "Kapatmak için önce ⏳ BEKLİYOR düğmesine basıp zamanlı kaydı iptal et.")
         return False
 
     def _ls_shutdown(self):
+        self._sched_timer.stop()
+        self._sched_target = None
         dl = self._rec_dl
         if dl is not None:
             self._rec_quiet = True
