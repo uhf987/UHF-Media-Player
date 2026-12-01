@@ -2,11 +2,17 @@
 
 PyQt5 + libmpv tabanlı, hafif bir video oynatıcı. Filmin sesinden **yapay zekâ ile altyazı üretir** ve bunu **bağlamı dikkate alarak Türkçeye çevirir**. Her şey yerel çalışır: ses, altyazı ve çeviri internete gönderilmez.
 
-> Altyazı özellikleri üç dosyadan oluşur: `video_studio_player.py` (oynatıcı ve arayüz), `live_subtitle.py` (Whisper, çeviri, model yönetimi) ve `subtitle_sync.py` (altyazı senkronlama). Canlı yayın açma ve kayıt `live_stream.py` içindedir.
+> Altyazı özellikleri üç dosyadan oluşur: `video_studio_player.py` (oynatıcı ve arayüz), `live_subtitle.py` (Whisper, çeviri, model yönetimi) ve `subtitle_sync.py` (altyazı senkronlama). Canlı yayın açma ve kayıt `live_stream.py`, link indirme (yt-dlp) `link_download.py` ve `dl_tools.py` içindedir.
 
 ## Özellikler
 
 - **🔗 Canlı yayın (m3u8)** — Üst çubukta 📂'nin yanındaki 🔗 düğmesi link penceresini açar. Linki yapıştır (panoda bir http linki varsa hazır gelir), **▶ Oynat**'a bas; yayın doğrudan oynatıcıda açılır. Link 403 hatası veriyorsa pencerenin **Gelişmiş** bölümüne `Referer` (yayının bulunduğu site adresi) ve `User-Agent` yazılır; aynı bilgi hem oynatmada hem kayıtta kullanılır. Son girilen link ve gelişmiş ayarlar hatırlanır. Yayın kesilirse (ör. sunucu bağlantıyı kapatırsa) oynatıcı kendiliğinden duraklamaz, yayına otomatik yeniden bağlanır (üst üste 5 başarısız denemeden sonra yayının bittiğini bildirir). Tampon boşalırsa durum çubuğunda "Tampon dolduruluyor…" yazar.
+- **⬇ İndir ve aç (YouTube / m3u8 / mp4 linki)** — 🔗 penceresinde linki yapıştırıp **⬇ İndir ve aç**'a bas. Video yt-dlp ile yerel bir dosyaya indirilir (kalite seçilebilir: 1080p, en iyi, 720p, 480p ya da yalnızca ses), bitince oynatıcıda açılır. Artık normal bir dosya olduğu için ✂ kesme, 💾 dışa aktarma, 🎙 altyazı, 🌐 çeviri ve 🔄 senkron çalışır. **Akış:** linki ver → indir → 🎙 (ya da hazırsa doğrudan) → 🌐 → Türkçe altyazıyla izle. Notlar:
+  - YouTube'un **elle yazılmış** İngilizce altyazısı varsa birlikte indirilir ve `film.ai.en.srt` adıyla kaydedilir; 🎙'u beklemeden doğrudan 🌐 çeviriye geçilir. Otomatik (makine) altyazıları kasıtlı olarak alınmaz (satırları tekrarlıdır); altyazı yoksa 🎙 Whisper ile üretilir.
+  - Araçlar (`yt-dlp`, `deno`, gerekirse `ffmpeg`) ilk kullanımda program klasöründeki `bin` klasörüne (yazılamıyorsa `%LOCALAPPDATA%\UHFDownloader\bin`) indirilir ve günde bir kendiliğinden güncellenir. Oynatıcının yanında `ffmpeg.exe` varsa o kullanılır. UHF Downloader kuruluysa aynı `bin` klasörünü paylaşırlar.
+  - Firefox kuruluysa YouTube'un "bot değilim" doğrulaması için Firefox çerezleri kendiliğinden kullanılır (okunamazsa çerezsiz denenir).
+  - İndirme sürerken 🔗 düğmesi ilerlemeyi (⬇ 42%) gösterir; basınca iptal sorar. Program kapatılırken de sorar. Canlı (bitmemiş) yayınlar indirilemez: onları ▶ Oynat ile açıp ● ile kaydet.
+  - DRM korumalı içerik indirilemez. İndirdiğin içeriğin telif haklarına ve sitenin kullanım koşullarına uymak sana aittir.
 - **● Kayıt** — Kırmızı ● düğmesi o anki canlı yayını ffmpeg ile `-c copy` (yeniden kodlama yok, kalite kaybı yok) diske kaydeder. Basınca başlar (düğme yanıp sönen **■ KAYIT** olur, yanında süre ve dosya boyutu görünür), tekrar basınca dosya düzgünce kapatılır. Kayıt sürerken yayın bu pencerede oynamaya devam eder. Bu sırada başka bir video açarsan (📂, sürükle-bırak ya da dosyaya çift tıklama) ya da 🔗 ile başka bir yayın açarsan, o **ayrı yeni bir pencerede** açılır; kayıt yapan pencere ve kayıt hiç etkilenmez. Kayıt sürerken program **kapatılamaz**: pencereyi kapatmaya çalışırsan uyarı çıkar, önce ■ KAYIT ile kaydı durdurman gerekir. **Sağ tık:** kayıt klasörünü seç/aç, biçimi seç (`.ts` varsayılan, `.mkv`, `.mp4`). Başarısız olursa nedeni ve (403/404 için) ne yapılacağı gösterilir.
 
 **Zamanlı kayıt:** ● düğmesinin yanındaki saat kutusuna başlangıç saatini yaz (örn. `21:30` ya da `21:30:15`, Windows saatine göre) ve ● düğmesine bas; düğme ⏳ BEKLİYOR olur ve kayıt o saatte otomatik başlar. Tekrar basarsan zamanlı kayıt iptal edilir. Kutu boşsa ● kaydı hemen başlatır. Saat bugün için geçmişse hemen mi yoksa yarın mı başlasın diye sorar. Kutu hiçbir yere kaydedilmez, program her açıldığında boş gelir. Zamanlı kayıt beklerken de program kapatılamaz ve başka video/yayın ayrı pencerede açılır.
@@ -129,7 +135,7 @@ Programı başka bilgisayara taşımak bu dosyaları taşımaz; her kullanıcı 
 
 ## Elle exe oluşturma (PyInstaller)
 
-`video_studio_player.py`, `win98.py` (Windows 98 görünümü), `live_stream.py` ve `live_subtitle.py` aynı klasörde olmalıdır.
+`video_studio_player.py`, `win98.py` (Windows 98 görünümü), `live_stream.py`, `link_download.py`, `dl_tools.py` ve `live_subtitle.py` aynı klasörde olmalıdır.
 
 ```bash
 pyinstaller --onedir --windowed --noupx --name UHF --icon=icon.ico --add-data "icon.ico;." video_studio_player.py
@@ -169,6 +175,8 @@ python -m nuitka --standalone --enable-plugin=pyqt5 --windows-console-mode=disab
 | Çeviri satırları eksik/tekrarlı | Program otomatik olarak daha küçük parçalarla yeniden dener; olmazsa satır satır çevirir. |
 | Canlı yayın açılıyor ama kayıt "403" ile başarısız | 🔗 penceresinde **Gelişmiş**'e Referer (yayının bulunduğu site) ve User-Agent yazın. |
 | Kayıt "404" ile başarısız | Link süresi dolmuş olabilir, taze bir link alın. |
+| İndirme "YouTube giriş istiyor" diyor | Firefox'ta YouTube'a giriş yapıp tekrar dene (program Firefox çerezini kullanır). |
+| İndirme "yt-dlp kurulamadı" | İnternet/antivirüs: `bin` klasörünü kontrol et; UHF Downloader'daki `⟳ UPDATE` de aynı klasörü yeniler. |
 | ● "ffmpeg bulunamadı" | `winget install ffmpeg` ya da `ffmpeg.exe`'yi program klasörüne koyun. |
 
 ## Bilinen sınırlar

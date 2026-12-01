@@ -30,8 +30,20 @@ from PyQt5.QtGui import QDesktopServices, QRegExpValidator, QColor, QPalette
 from PyQt5.QtWidgets import (
     QFrame, QApplication, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QLineEdit, QPushButton, QMenu, QFileDialog, QMessageBox, QActionGroup,
-    QWidget,
+    QWidget, QComboBox, QCheckBox,
 )
+try:
+    from link_download import (QUALITIES as DL_QUALITIES, DEFAULT_QUALITY as DL_DEFAULT_Q,
+                               LinkDownloadMixin)
+except Exception as _dl_err:  # pragma: no cover  (indirme özelliği olmadan da çalışsın)
+    DL_QUALITIES, DL_DEFAULT_Q = (), ""
+    print("link_download yüklenemedi:", _dl_err)
+
+    class LinkDownloadMixin:          # yedek: indirme yok, geri kalan her şey çalışır
+        def _dl_init_state(self): pass
+        def _dl_busy(self): return False
+        def _dl_cancel(self): pass
+        def _dl_confirm_close(self): return True
 
 LS_FORMATS = ("ts", "mkv", "mp4")
 _BROWSER_HINT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
@@ -52,17 +64,20 @@ def _fmt_hms(sec):
 class StreamUrlDialog(QDialog):
     """Link (ve gerekirse Referer / User-Agent) giriş penceresi."""
 
-    def __init__(self, parent, url="", referer="", ua=""):
+    def __init__(self, parent, url="", referer="", ua="", dl=None):
+        """dl: {"quality","subs","dir"} verilirse "⬇ İndir ve aç" bölümü gösterilir."""
         super().__init__(parent)
-        self.setWindowTitle("Canlı Yayın Linki")
+        self.setWindowTitle("Link aç / indir")
         self.setMinimumWidth(580)
+        self.mode = "play"
+        self._dl = dl
 
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("m3u8 linkini yapıştır:"))
+        lay.addWidget(QLabel("Linki yapıştır (YouTube, m3u8, mp4 ...):"))
 
         row = QHBoxLayout()
         self.url_edit = QLineEdit(url)
-        self.url_edit.setPlaceholderText("https://.../playlist.m3u8")
+        self.url_edit.setPlaceholderText("https://youtube.com/watch?v=...  veya  https://.../playlist.m3u8")
         self.url_edit.setClearButtonEnabled(True)
         row.addWidget(self.url_edit, 1)
         btn_paste = QPushButton("Yapıştır")
@@ -92,14 +107,42 @@ class StreamUrlDialog(QDialog):
         self.adv.setVisible(bool(referer or ua))
         self.adv_btn.setChecked(bool(referer or ua))
 
+        if dl is not None:
+            box = QFrame()
+            box.setFrameStyle(QFrame.StyledPanel | QFrame.Sunken)
+            g = QGridLayout(box)
+            title = QLabel("İndirip aç (✂ kesme, 💾 dışa aktarma, 🎙 altyazı, 🌐 çeviri çalışsın diye):")
+            g.addWidget(title, 0, 0, 1, 3)
+            g.addWidget(QLabel("Kalite:"), 1, 0)
+            self.q_combo = QComboBox()
+            self.q_combo.addItems(list(DL_QUALITIES))
+            i = self.q_combo.findText(dl.get("quality") or DL_DEFAULT_Q)
+            self.q_combo.setCurrentIndex(max(0, i))
+            g.addWidget(self.q_combo, 1, 1)
+            self.subs_chk = QCheckBox("Varsa YouTube'un İngilizce altyazısını da indir")
+            self.subs_chk.setChecked(bool(dl.get("subs", True)))
+            g.addWidget(self.subs_chk, 2, 0, 1, 3)
+            g.addWidget(QLabel("Klasör:"), 3, 0)
+            self.dir_edit = QLineEdit(dl.get("dir", ""))
+            g.addWidget(self.dir_edit, 3, 1)
+            btn_dir = QPushButton("…")
+            btn_dir.setFixedWidth(30)
+            btn_dir.clicked.connect(self._pick_dir)
+            g.addWidget(btn_dir, 3, 2)
+            lay.addWidget(box)
+
         btns = QHBoxLayout()
         btns.addStretch(1)
-        ok = QPushButton("▶ Oynat")
-        ok.setDefault(True)
-        ok.clicked.connect(self.accept)
         cancel = QPushButton("İptal")
         cancel.clicked.connect(self.reject)
         btns.addWidget(cancel)
+        if dl is not None:
+            dbtn = QPushButton("⬇ İndir ve aç")
+            dbtn.clicked.connect(self._accept_download)
+            btns.addWidget(dbtn)
+        ok = QPushButton("▶ Oynat")
+        ok.setDefault(True)
+        ok.clicked.connect(self.accept)
         btns.addWidget(ok)
         lay.addLayout(btns)
 
@@ -116,6 +159,22 @@ class StreamUrlDialog(QDialog):
         txt = QApplication.clipboard().text().strip()
         if txt:
             self.url_edit.setText(txt.splitlines()[0].strip())
+
+    def _pick_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "İndirme klasörü", self.dir_edit.text())
+        if d:
+            self.dir_edit.setText(d)
+
+    def _accept_download(self):
+        if not self.url_edit.text().strip():
+            return
+        self.mode = "download"
+        self.accept()
+
+    def dl_values(self):
+        """(kalite, altyazı_indir, klasör)"""
+        return (self.q_combo.currentText(), self.subs_chk.isChecked(),
+                self.dir_edit.text().strip())
 
     def values(self):
         return (self.url_edit.text().strip(), self.ref_edit.text().strip(),
@@ -375,11 +434,12 @@ class HlsRecorder(QObject):
         self.done.emit(reason, detail)
 
 
-class LiveStreamMixin:
+class LiveStreamMixin(LinkDownloadMixin):
     LS_FFMPEG = "ffmpeg"     # ana dosya gerçek yolu atar
 
     # ------------------------------------------------------------ durum
     def _ls_init_state(self):
+        self._dl_init_state()
         self._stream_url = None
         self._stream_referer = ""
         self._stream_ua = ""
@@ -419,7 +479,8 @@ class LiveStreamMixin:
     def _ls_build_top_buttons(self, top_bar):
         self.btn_url = QPushButton("Link")
         self.btn_url.setFixedSize(52, 25)
-        self.btn_url.setToolTip("Canlı yayın linki aç (m3u8)")
+        self.btn_url.setToolTip("Link aç (YouTube / m3u8) ya da indirip aç\n"
+                                "İndirme sürerken basarsan iptal sorar")
 
         self.btn_rec = QPushButton("● Kayıt")
         self.btn_rec.setFixedSize(78, 25)
@@ -488,6 +549,11 @@ class LiveStreamMixin:
 
     # ------------------------------------------------------------ yayın aç
     def open_stream_dialog(self):
+        if self._dl_busy():
+            r = QMessageBox.question(self, "İndirme sürüyor", "İndirme iptal edilsin mi?")
+            if r == QMessageBox.Yes:
+                self._dl_cancel()
+            return
         s = self._ls_settings()
         last_url = s.value("stream/url", "", type=str)
         referer = s.value("stream/referer", "", type=str)
@@ -496,7 +562,13 @@ class LiveStreamMixin:
         clip = clip.splitlines()[0].strip() if clip else ""
         url = clip if clip.lower().startswith(("http://", "https://")) else last_url
 
-        dlg = StreamUrlDialog(self, url, referer, ua)
+        dl_opts = None
+        if DL_QUALITIES:
+            dl_dir = s.value("dl/dir", "", type=str) or self._ls_rec_dir()
+            dl_opts = {"quality": s.value("dl/quality", DL_DEFAULT_Q, type=str),
+                       "subs": s.value("dl/subs", True, type=bool),
+                       "dir": dl_dir}
+        dlg = StreamUrlDialog(self, url, referer, ua, dl_opts)
         if dlg.exec_() != QDialog.Accepted:
             return
         url, referer, ua = dlg.values()
@@ -505,6 +577,14 @@ class LiveStreamMixin:
         s.setValue("stream/url", url)
         s.setValue("stream/referer", referer)
         s.setValue("stream/ua", ua)
+        if dlg.mode == "download" and dl_opts is not None:
+            quality, subs, outdir = dlg.dl_values()
+            outdir = outdir or self._ls_rec_dir()
+            s.setValue("dl/quality", quality)
+            s.setValue("dl/subs", subs)
+            s.setValue("dl/dir", outdir)
+            self.start_link_download(url, referer, ua, quality, subs, outdir)
+            return
         self.open_stream(url, referer, ua)
 
     def open_stream(self, url, referer="", ua=""):
@@ -1198,7 +1278,7 @@ class LiveStreamMixin:
     def _ls_confirm_close(self):
         """Kayıt sürerken pencere KAPATILAMAZ; önce ■ ile kaydı durdurmak gerekir."""
         if not self._ls_busy():
-            return True
+            return self._dl_confirm_close()      # indirme sürüyorsa sor
         if self._ls_recording():
             QMessageBox.warning(
                 self, "Kayıt sürüyor",
