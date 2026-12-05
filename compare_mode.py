@@ -218,6 +218,9 @@ class CompareModeMixin:
         if on == self._cmp_active:
             return
         self._cmp_active = on
+        quick = getattr(self, "btn_compare", None)      # oynat'ın yanındaki düğme
+        if quick is not None:
+            quick.setChecked(on)
         if self.btn_cmp.isChecked() != on:
             self.btn_cmp.blockSignals(True)
             self.btn_cmp.setChecked(on)

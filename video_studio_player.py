@@ -167,6 +167,12 @@ try:
 except Exception as _sync_err:  # pragma: no cover
     SYNC = None
     print("subtitle_sync yüklenemedi:", _sync_err)
+# 🎚 Ses senkronlama (bozuk senkronlu dublajı uyumlu altyazıya göre hizalar)
+try:
+    import audio_sync as ASYNC  # noqa: E402
+except Exception as _async_err:  # pragma: no cover
+    ASYNC = None
+    print("audio_sync yüklenemedi:", _async_err)
 
 # ⇄ Karşılaştırma (A/B) modu: iki videoyu aynı karede, sol tık basılı = 2. video
 from compare_mode import CompareModeMixin  # noqa: E402
@@ -1758,6 +1764,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.setAcceptDrops(True)
         self.setFocusPolicy(Qt.StrongFocus)
 
+        self._audio_sync_win = None
         self.current_path = None
         self.native_w = None
         self.native_h = None
@@ -1905,6 +1912,10 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.chk_auto_rename = act(
             m_tools, "Tanınınca dosyayı yeniden adlandır",
             "İşaretli değilse sadece sonucu gösterir, dosyaya dokunmaz", checkable=True)
+        m_tools.addSeparator()
+        self.act_audio_sync = act(
+            m_tools, "Sesi altyazıya göre hizala…",
+            "Senkronu bozuk ses dosyasını, uyumlu altyazıyı ölçü alarak videoya oturtur")
         m_tools.addSeparator()
         self.model_btn = act(
             m_tools, "Model ayarları…",
@@ -2099,9 +2110,13 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self._ls_build_top_buttons(left_box)   # Link + Kayıt + saat kutusu
         left_items = [self.btn_open, self.btn_url, self.btn_rec, self.edt_rec_time]
 
-        self.btn_back = win98.button("« 3 sn", "3 sn geri (←)")
+        self.btn_shazam = win98.icon_button(
+            win98.clef_icon(), "Şarkıyı tanı (Shazam)\nOynatılan andaki müziği tanır.")
         self.play_btn = win98.PlayButton()
-        self.btn_fwd = win98.button("3 sn »", "3 sn ileri (→)")
+        self.btn_compare = win98.icon_button(
+            win98.compare_icon(),
+            "Karşılaştırma modu\nİki videoyu aynı karede karşılaştır; Tab ile 1 ↔ 2 geçiş",
+            checkable=True)
 
         self.volume_slider = QSlider(Qt.Horizontal)
         self.volume_slider.setRange(0, 100)
@@ -2126,10 +2141,10 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
 
         controls_panel_layout.addLayout(self._symmetric_row(
             left_items,
-            [self.btn_back, self.play_btn, self.btn_fwd],
+            [self.btn_shazam, self.play_btn, self.btn_compare],
             [self.btn_mono_l, self.btn_mono_r, self.volume_slider, self.btn_edit]))
 
-        # ---- 2. satır: [ses izi | altyazı izi | ayar] ‖ [Altyazı | Çevir | Senkron] ----
+        # ---- 2. satır: [ses izi | altyazı izi | ayar] ‖ [Altyazı | Çevir | Senkron (üst üste)] ----
         tracks_layout = QHBoxLayout()
         tracks_layout.setSpacing(win98.GAP)
         halves = []
@@ -2181,15 +2196,31 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             "Sonuç <altyazı>.synced.srt olarak kaydedilir; orijinal dosyaya dokunulmaz.\n"
             "Çalışırken tekrar basarsanız İPTAL eder."
         )
-        for b in (self.asr_btn, self.tr_btn, self.sync_btn):
+        self.audio_sync_btn = QPushButton(self.IDLE_AUDIO_SYNC)
+        self.audio_sync_btn.setToolTip(
+            "Sesi altyazıya göre hizala\n"
+            "Senkronu bozuk ses (dublaj) dosyasını, uyumlu altyazıyı ölçü alarak videoya oturtur."
+        )
+        for b in (self.asr_btn, self.tr_btn):
             b.setCheckable(True)
             b.setFixedHeight(win98.BTN_H)
             b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             halves[1][1].addWidget(b, 1)
+        # iki senkron düğmesi üst üste: üstte altyazı, altta ses
+        self.sync_btn.setCheckable(True)
+        sync_column = QVBoxLayout()
+        sync_column.setContentsMargins(0, 0, 0, 0)
+        sync_column.setSpacing(2)
+        for b in (self.sync_btn, self.audio_sync_btn):
+            b.setFixedHeight(win98.BTN_H - 3)
+            b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            sync_column.addWidget(b)
+        halves[1][1].addLayout(sync_column, 1)
         tracks_layout.addWidget(halves[0][0], 1)
         tracks_layout.addWidget(win98.separator())
         tracks_layout.addWidget(halves[1][0], 1)
         controls_panel_layout.addLayout(tracks_layout)
+        controls_panel_layout.addSpacing(2)
 
         main_layout.addWidget(self.controls_panel)
 
@@ -2267,8 +2298,10 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.act_url.triggered.connect(self.open_stream_dialog)
         self.act_quit.triggered.connect(self.close)
         self.act_fullscreen.triggered.connect(self.toggle_fullscreen)
-        self.btn_back.clicked.connect(lambda: self.seek_relative(-3))
-        self.btn_fwd.clicked.connect(lambda: self.seek_relative(3))
+        self.btn_shazam.clicked.connect(self.identify_and_rename_track)
+        self.btn_compare.clicked.connect(self.btn_cmp.setChecked)
+        self.btn_cmp.toggled.connect(self.btn_compare.setChecked)
+        self.audio_sync_btn.clicked.connect(self.open_audio_sync)
         self.btn_edit.toggled.connect(self._on_edit_toggled)
         self._ls_connect_signals()
         self.btn_pin.toggled.connect(self._toggle_always_on_top)
@@ -2302,6 +2335,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.tr_btn.clicked.connect(self.on_translate_clicked)
         self.sync_btn.clicked.connect(self.on_sync_clicked)
         self.model_btn.triggered.connect(self.open_model_settings)
+        self.act_audio_sync.triggered.connect(self.open_audio_sync)
 
         self.chk_rotate.stateChanged.connect(self._on_rotate_settings_changed)
         self.radio_cw.toggled.connect(self._on_rotate_settings_changed)
@@ -2329,7 +2363,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
 
     def _fit_buttons(self):
         """Sabit genişlikli düğmelerde yazı sığmazsa genişlet."""
-        for b in (self.btn_open, self.btn_url, self.btn_rec, self.btn_back, self.btn_fwd,
+        for b in (self.btn_open, self.btn_url, self.btn_rec,
                   self.btn_edit, self.subtitle_settings_btn, self.btn_export):
             need = b.fontMetrics().horizontalAdvance(b.text()) + 14
             if need > b.width() or need > b.minimumWidth():
@@ -2340,10 +2374,11 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         tüm kontrol widget'larının klavye odağını kapatıyoruz."""
         for w in (
             self.btn_open, self.btn_min, self.btn_max, self.btn_close,
-            self.btn_back, self.play_btn, self.btn_fwd, self.btn_edit,
+            self.btn_shazam, self.play_btn, self.btn_compare, self.btn_edit,
             self.btn_mono_l, self.btn_mono_r, self.volume_slider,
             self.seek_slider, self.audio_combo, self.subtitle_combo,
             self.subtitle_settings_btn, self.asr_btn, self.tr_btn, self.sync_btn,
+            self.audio_sync_btn,
             self.chk_rotate, self.radio_cw,
             self.radio_ccw, self.radio_180, self.chk_crop, self.chk_trim,
             self.trim_bar, self.btn_trim_start_minus, self.btn_trim_start_plus,
@@ -2526,6 +2561,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             seek_to = 0.0
 
         self.music_id_btn.setEnabled(False)
+        self.btn_shazam.setEnabled(False)
         self.status_label.setText("Şarkı tanınıyor…")
 
         do_rename = self.chk_auto_rename.isChecked()
@@ -2537,6 +2573,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
 
     def _music_id_cleanup(self):
         self.music_id_btn.setEnabled(True)
+        self.btn_shazam.setEnabled(True)
         self._music_id_worker = None
 
     def _on_music_id_ok(self, new_path, artist, title):
@@ -2572,7 +2609,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
     LIVE_IDLE_ASR = "Altyazı üret"
     LIVE_IDLE_TR = "Çevir"
     LIVE_SUB_TITLE = "Canlı Türkçe"
-    LIVE_IDLE_SYNC = "Senkronla"
+    LIVE_IDLE_SYNC = "⇄ Altyazı senk."
+    IDLE_AUDIO_SYNC = "♪ Ses senk."
 
     def _retire_worker(self, worker):
         """Çalışmaya devam eden bir QThread'in nesnesi çöp toplayıcıya gidip
@@ -2642,6 +2680,21 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
                 if not w.wait(wait_ms):
                     w.terminate()
                     w.wait(500)
+
+    def open_audio_sync(self):
+        if ASYNC is None:
+            QMessageBox.warning(self, "Eksik dosya",
+                                "audio_sync.py bulunamadı (oynatıcıyla aynı klasörde olmalı) "
+                                "ya da numpy yüklü değil.")
+            return
+        if self._audio_sync_win is None or not self._audio_sync_win.isVisible():
+            video = self.current_path if self.current_path and os.path.isfile(self.current_path) else ""
+            srt = getattr(self, "_dropped_srt", None) or ""
+            audio = [t for t in (self._last_tracks or []) if t.get("type") == "audio" and not t.get("external")]
+            track = next((k for k, t in enumerate(audio) if t.get("selected")), 0) if video else 0
+            self._audio_sync_win = ASYNC.make_window(self, video, srt, track)
+        self._audio_sync_win.show()           # pencere açıkken oynatıcı kullanılabilir
+        self._audio_sync_win.raise_()
 
     def open_model_settings(self):
         if LIVE is None:
@@ -3663,6 +3716,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             event.ignore()
             return
         self._cmp_shutdown()
+        if self._audio_sync_win is not None:
+            self._audio_sync_win.shutdown()
         self._cancel_live_workers(wait_ms=3000)
         self._cancel_thumb_workers()
         for w in list(self._thumb_workers):

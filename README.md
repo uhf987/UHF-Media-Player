@@ -202,3 +202,7 @@ python srt_ceviri.py film.srt --src en --dst tr --model translategemma:12b
 ## Lisans
 
 Lisansı eklemeyi unutmayın (`LICENSE` dosyası). Üçüncü taraf bileşenlerin lisansları kendilerine aittir: libmpv, ffmpeg, faster-whisper / CTranslate2, Whisper modelleri, Purfview Faster-Whisper-XXL ve TranslateGemma.
+
+## Sesi altyazıya göre hizalama
+
+**Araçlar > Sesi altyazıya göre hizala…** Videoya uyumlu bir altyazıyı ölçü alır, senkronu bozuk dublaj sesini parça parça yerine oturtur. Boşluklar videonun orijinal sesiyle doldurulur; çıktı `.senkron.ac3` dosyasıdır. Döküm için varsa Faster-Whisper-XXL kullanılır. Tek başına da çalışır: `python audio_sync.py`.

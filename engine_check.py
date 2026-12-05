@@ -77,6 +77,7 @@ def run(report_path, live, ffmpeg, ffprobe):
     check("Ses okuma ve konuşma algılama", audio_and_vad)
     check("Whisper modeli", model)
     check("Altyazı senkronlama", lambda: __import__("subtitle_sync") and None)
+    check("Ses senkronlama", lambda: __import__("audio_sync") and None)
     check("Şarkı tanıma", lambda: __import__("shazamio") and None, required=False)
 
     lines.append("SONUÇ: " + ("BAŞARILI" if not failed else "BAŞARISIZ -> " + ", ".join(failed)))

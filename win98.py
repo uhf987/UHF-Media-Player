@@ -6,9 +6,9 @@ penceresine dokunmuyor (bkz. VideoFrame içindeki not).
 """
 import sys
 
-from PyQt5.QtCore import Qt, QRect, QSize, QEvent, pyqtSignal
+from PyQt5.QtCore import Qt, QRect, QRectF, QPointF, QSize, QEvent, pyqtSignal
 from PyQt5.QtGui import (QPalette, QColor, QFont, QPainter, QLinearGradient,
-                         QPixmap, QIcon)
+                         QPixmap, QIcon, QPen, QPainterPath)
 from PyQt5.QtWidgets import QPushButton, QWidget, QHBoxLayout, QFrame
 
 # klasik Windows renkleri
@@ -100,6 +100,61 @@ def _play_icon(paused):
         p.fillRect(7, 1, 3, 10, DARK)
     p.end()
     return QIcon(pm)
+
+
+def _icon(draw, w=18, h=18):
+    """4 kat büyük çizilip küçültülen (yumuşak kenarlı) ikon; yazı tipine bağlı değil."""
+    pm = QPixmap(w * 4, h * 4)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.scale(4, 4)
+    draw(p)
+    p.end()
+    return QIcon(pm.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+
+
+def clef_icon():
+    """Sol anahtarı (şarkı tanıma)."""
+    def draw(p):
+        path = QPainterPath(QPointF(9.4, 11.2))
+        path.cubicTo(7.8, 10.6, 8.1, 8.4, 10.0, 8.4)
+        path.cubicTo(12.6, 8.4, 13.3, 12.0, 11.0, 13.2)
+        path.cubicTo(8.2, 14.7, 4.9, 12.8, 5.2, 9.8)
+        path.cubicTo(5.5, 6.9, 11.4, 5.4, 11.3, 2.6)
+        path.cubicTo(11.2, 0.2, 8.6, 1.0, 8.5, 4.2)
+        path.cubicTo(8.5, 6.6, 10.4, 13.0, 10.6, 15.2)
+        path.cubicTo(10.8, 17.3, 8.6, 17.6, 7.5, 16.5)
+        p.setPen(QPen(DARK, 1.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPath(path)
+        p.setPen(Qt.NoPen)
+        p.setBrush(DARK)
+        p.drawEllipse(QPointF(7.8, 15.9), 1.25, 1.25)
+    return _icon(draw)
+
+
+def compare_icon():
+    """İkiye bölünmüş kare: solda açık, sağda lacivert, ortada ayırıcı (A/B)."""
+    def draw(p):
+        p.fillRect(QRectF(1, 3, 10, 12), LIGHT)
+        p.fillRect(QRectF(11, 3, 10, 12), NAVY)
+        p.setPen(QPen(DARK, 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(QRectF(1, 3, 20, 12))
+        p.fillRect(QRectF(10.25, 0.5, 1.5, 17), DARK)
+        p.setPen(Qt.NoPen)
+        p.setBrush(DARK)
+        p.drawPolygon(QPointF(3.5, 9), QPointF(7.5, 6), QPointF(7.5, 12))
+        p.setBrush(LIGHT)
+        p.drawPolygon(QPointF(18.5, 9), QPointF(14.5, 6), QPointF(14.5, 12))
+    return _icon(draw, 22, 18)
+
+
+def icon_button(icon, tip, checkable=False):
+    b = button("", tip, checkable=checkable)
+    b.setIcon(icon)
+    b.setIconSize(QSize(22, 18))
+    return b
 
 
 class PlayButton(QPushButton):
