@@ -554,11 +554,18 @@ def text_boundary(p, q, asr, ref, a):
         return p["u1"], max(p["u1"], q["u0"] - extra)
     rs = np.array([c["start"] for c in ref]); re_ = np.array([c["end"] for c in ref])
 
+    words = [set(w for w in re.findall(r"\w+", c["text"].lower()) if len(w) > 2) for c in ref]
+
     def fit(c, b):
         s, e = a * c["start"] + b, a * c["end"] + b
         inter = np.minimum(re_, e) - np.maximum(rs, s)
         iou = np.clip(inter / (np.maximum(re_, e) - np.minimum(rs, s)), 0, None)
-        return float(iou.max())
+        mine = set(w for w in re.findall(r"\w+", c["text"].lower()) if len(w) > 2)
+        sim = 0.0                                          # aynı dilde yazı benzerliği zamanlamadan güvenilirdir
+        if mine:
+            for i in np.where(np.abs(rs - s) <= 4.0)[0]:
+                sim = max(sim, len(mine & words[i]) / len(mine | words[i]))
+        return 0.3 * float(iou.max()) + sim
 
     d = np.array([fit(c, p["b"]) - fit(c, q["b"]) for c in lines])
     score = np.concatenate([[0], np.cumsum(d)])
@@ -694,6 +701,124 @@ def parts_from_scan(hits, win=20.0, tol=0.08):
              "n": len(g), "audio": True, "hits": [x[0] for x in g]} for g in groups if len(g) >= 3]
 
 
+def rescue(parts, hits, asr, ref, a, win=20.0, tol=0.08):
+    """parts_from_scan'in attığı seyrek pencereleri geri kazanır. Çok kesilmiş sürümlerde (TV kopyası,
+    uzatılmış video) kısa bölümlerde yalnızca bir-iki pencere tutar. Parçalarla aynı kaymadaki pencere
+    o parçayı uzatır; yeni bir kayma ise komşu kaymaların arasında kalmalı ve o bölgedeki konuşma
+    başlangıçları altyazıyla da doğrulanmalıdır."""
+    if not parts or not ref:
+        return parts
+    parts = [dict(p, hits=list(p["hits"])) for p in parts]
+    rs = np.array(sorted(c["start"] for c in ref))
+    xs = np.array([a * c["start"] for c in asr])
+    used = {u for p in parts for u in p["hits"]}
+    loose = []                                              # [[u...], b]
+    for u, b in hits:
+        if u in used:
+            continue
+        if loose and abs(b - loose[-1][1]) <= tol and u - loose[-1][0][-1] <= 300:
+            loose[-1][0].append(u)
+        else:
+            loose.append([[u], b])
+
+    def spoken(u0, u1, b):
+        x = xs[(xs >= u0 - 15) & (xs <= u1 + 15)]
+        if len(x) < 4:
+            return 0.0, len(x)
+        err = np.min(np.abs(rs[None, :] - (x + b)[:, None]), axis=1)
+        return float((err < 0.5).mean()), len(x)
+
+    for us, b in loose:
+        u0, u1 = us[0], us[-1] + win
+        before = [p for p in parts if p["u0"] <= us[0]]
+        after = [p for p in parts if p["u0"] > us[0]]
+        left = before[-1] if before else None
+        right = after[0] if after else None
+        same = [p for p in (left, right) if p and abs(p["b"] - b) <= tol]
+        if same:
+            q = same[0]
+            q["u0"], q["u1"] = min(q["u0"], u0), max(q["u1"], u1)
+            q["hits"] = sorted(q["hits"] + us)
+            q["n"] = len(q["hits"])
+            continue
+        if left and (b < left["b"] - 1 or u0 < left["u1"] - win):
+            continue
+        if right and (b > right["b"] + 1 or u1 > right["u0"] + win):
+            continue
+        share, n = spoken(u0, u1, b)
+        have = int(((rs >= u0 + b - 15) & (rs <= u1 + b + 15)).sum())
+        holey = n >= 4 and have < 0.5 * n                   # altyazıda o bölgede satır yoksa doğrulanamaz
+        if (holey and len(us) >= 2) or (share >= (0.4 if len(us) >= 2 else 0.6) and n >= 4):
+            parts.append({"b": float(b), "u0": u0, "u1": u1, "n": len(us), "audio": True, "hits": us})
+            parts.sort(key=lambda p: p["u0"])
+    return parts
+
+
+def text_fill(parts, asr, ref, a, win=30.0, step=10.0, tol=0.35):
+    """Ses taramasının hiç pencere bulamadığı uzun boşluklarda (iki parça arasında kayma değişiyorsa)
+    ara kaymaları dublaj satırı başlangıçları ile altyazıdan arar. Tek pencere yetmez: aynı kayma
+    en az iki ardışık pencerede en az %80 eşleşmeli. Bulunanlar 'yalnızca altyazıya göre' işaretlenir."""
+    if not parts or not ref or not asr:
+        return parts
+    rs = np.array(sorted(c["start"] for c in ref))
+    xs = np.array(sorted(a * c["start"] for c in asr))
+    parts = sorted(parts, key=lambda p: p["u0"])
+    for _ in range(3):
+        added = []
+        for p, q in zip(parts, parts[1:]):
+            g0, g1 = p["u1"], q["u0"]
+            lo, hi = sorted((p["b"], q["b"]))
+            if g1 - g0 < 60 or hi - lo < 1.0:
+                continue
+            grid = np.arange(lo - 1.0, hi + 1.0, 0.1)
+            good = []                                          # (başlangıç, kayma, eşleşen sayısı)
+            for w0 in np.arange(g0 - 10.0, g1 - win + 10.0 + 1e-6, step):
+                x = xs[(xs >= w0) & (xs < w0 + win)]
+                if len(x) < 6:
+                    continue
+                hit = np.array([(np.min(np.abs(rs[None, :] - (x + b)[:, None]), axis=1) < tol).sum()
+                                for b in grid])
+                k = int(np.argmax(hit))
+                far = np.abs(grid - grid[k]) > 2.0              # başka bir kayma da aynı derecede uyuyorsa belirsiz
+                if far.any() and hit[far].max() > hit[k] - 0.12 * len(x):
+                    continue
+                if hit[k] >= 0.8 * len(x):
+                    good.append((w0, float(grid[k]), int(hit[k])))
+            groups = []
+            for g in good:
+                if groups and g[0] - groups[-1][-1][0] <= step * 2.01 and abs(g[1] - groups[-1][-1][1]) <= 0.6:
+                    groups[-1].append(g)
+                else:
+                    groups.append([g])
+            for grp in groups:
+                if len(grp) < 2:
+                    continue
+                u0, u1 = grp[0][0], grp[-1][0] + win
+                x = xs[(xs >= u0) & (xs < u1)]
+                b0 = float(np.median([g[1] for g in grp]))
+                res = [rs[np.argmin(np.abs(rs - (v + b0)))] - v for v in x]
+                res = np.array([r for r in res if abs(r - b0) < tol])
+                if len(res) < 8:
+                    continue
+                b = float(np.median(res))
+                if min(abs(b - p["b"]), abs(b - q["b"])) <= 0.6 or not (lo - 1 <= b <= hi + 1):
+                    continue
+                added.append({"b": b, "u0": u0, "u1": u1, "n": 8, "audio": False, "hits": []})
+        if not added:
+            break
+        parts = sorted(parts + added, key=lambda p: p["u0"])
+        merged = []
+        for t in parts:                                        # art arda gelen aynı kaymalı altyazı parçaları
+            if (merged and not t["hits"] and not merged[-1]["hits"] and abs(t["b"] - merged[-1]["b"]) <= 0.4
+                    and t["u0"] - merged[-1]["u1"] < 60):
+                m = merged[-1]
+                m["b"], m["u1"] = (m["b"] + t["b"]) / 2, max(m["u1"], t["u1"])
+                continue
+            merged.append(t)
+        parts = merged
+    return parts
+
+
 def absorb_islands(parts, fd, fo, small=14):
     """Az pencereli ve komşusuna çok yakın / iki yanı aynı kaymalı parçalar çoğunlukla tekrar eden
     müzikten doğan yanılgıdır: o bölge komşunun kaymasıyla da aynı derecede uyuyorsa birleştirilir."""
@@ -707,9 +832,9 @@ def absorb_islands(parts, fd, fo, small=14):
     while changed:
         changed = False
         for k, p in enumerate(parts):
-            if "hits" not in p or p["n"] > small:
+            if "hits" not in p or not p["hits"] or p["n"] > small:
                 continue
-            near = [parts[j] for j in (k - 1, k + 1) if 0 <= j < len(parts) and "hits" in parts[j]]
+            near = [parts[j] for j in (k - 1, k + 1) if 0 <= j < len(parts) and parts[j].get("hits")]
             sandwich = len(near) == 2 and abs(near[0]["b"] - near[1]["b"]) <= 0.15
             near = [q for q in near if q["n"] > p["n"] and (sandwich or abs(q["b"] - p["b"]) <= 0.3)]
             if not near:
@@ -737,7 +862,8 @@ def combine(text_parts, sound, dub_len):
     """Ses taraması filmin yeterli kısmını kapsıyorsa o esas alınır; altyazıdan gelen parçalar yalnızca
     taramanın uzun süre sessiz kaldığı yerlerde ve sıraya uyuyorsa eklenir. -> (parçalar, tarama_esas_mı)"""
     covered = sum(min(p["n"] * 5.0 + 15.0, p["u1"] - p["u0"]) for p in sound)
-    if not sound or covered < 0.2 * dub_len:
+    strong = sum(p["n"] for p in sound if p["n"] >= 8)        # uzun, tutarlı eşleşme kanıtı
+    if not sound or (covered < 0.2 * dub_len and strong < 60):
         return drop_outliers(text_parts), False
     out = list(sound)
     for t in text_parts:
@@ -991,6 +1117,66 @@ def render(pieces, dub, orig, video_len, out_path, tmp, fill):
     return gaps
 
 
+def audit(pieces, parts, asr, ref, a, tol=0.4):
+    """Ses yazılmış parçaları altyazıya karşı bağımsız denetler (izlemeden kontrol listesi).
+    -> (satırlar, doğrulanan_oran): dublaj bölümlerinin altyazıyla uyum oranı ve şüpheli yerler."""
+    if not pieces or not ref or not asr:
+        return [], None
+    rs = np.array(sorted(c["start"] for c in ref))
+    xs = np.array(sorted(a * c["start"] for c in asr))
+    known = sorted({round(p["b"], 3) for p in parts})
+
+    def share(x, b):
+        return float((np.min(np.abs(rs[None, :] - (x + b)[:, None]), axis=1) < tol).mean())
+
+    ok = tot = 0
+    flags, weak = [], []
+    for v0, v1, u0 in pieces:
+        b = v0 - u0
+        u1 = u0 + (v1 - v0)
+        for w in np.arange(u0, max(u0 + 1, u1 - 19.9), 10.0):
+            x = xs[(xs >= w) & (xs < w + 20)]
+            if len(x) < 5:
+                continue
+            sa = share(x, b)
+            tot += 1
+            ok += sa >= 0.6
+            if sa <= 0.45:
+                best, bb = max((share(x, k), k) for k in known)
+                if best >= 0.8 and abs(bb - b) > 1.0:
+                    flags.append((w, bb, b))
+                else:
+                    weak.append(w + b)
+    out = []
+    groups = []
+    for f in flags:
+        if groups and f[0] - groups[-1][-1][0] <= 20 and abs(f[1] - groups[-1][-1][1]) < 1:
+            groups[-1].append(f)
+        else:
+            groups.append([f])
+    for g in groups:
+        w0, bb, b = g[0]
+        w1 = g[-1][0] + 20
+        if len(g) < 2:                                  # tek pencere rastlantı olabilir
+            continue
+        out.append(f"Kontrol: video {hms(w0 + b)} - {hms(w1 + b)} şu an +{b:.1f} sn ile yerleşti ama altyazı "
+                   f"+{bb:.1f} sn ile çok daha iyi uyuyor")
+    runs = []
+    for t in sorted(weak):
+        if runs and t - runs[-1][1] <= 25:
+            runs[-1][1] = t
+        else:
+            runs.append([t, t])
+    for t0, t1 in runs:
+        if t1 - t0 >= 40:
+            out.append(f"Kontrol: video {hms(t0)} - {hms(t1 + 20)} aralığında dublaj satırları altyazıyla "
+                       "uyuşmuyor (altyazıda satır yok ya da kayma yanlış olabilir)")
+    return out, (ok / tot if tot else None)
+
+
+VERSION = "audio_sync 2026-12-06 f"
+
+
 def hms(t):
     return S.fmt_ts(t)[:-4]
 
@@ -1037,7 +1223,7 @@ def sync_audio(video, srt, audio, out=None, model=None, language=None, video_tra
         hits = scan(fd, fo, bottom, top, say, stop)
         with open(out + ".tarama.txt", "w", encoding="utf-8") as f:       # sorun incelemek için
             f.writelines(f"{u:.0f}\t{b:+.2f}\n" for u, b in hits)
-        found = absorb_islands(parts_from_scan(hits), fd, fo)
+        found = absorb_islands(text_fill(rescue(parts_from_scan(hits), hits, asr, ref, a), asr, ref, a), fd, fo)
         parts, by_sound = combine(parts, found, dub_len)
         say(f"Ses taraması {len(found)} parça buldu; " +
             ("bu sonuç esas alındı." if by_sound else "yetersiz olduğu için altyazı eşleşmesi esas alındı."))
@@ -1050,7 +1236,8 @@ def sync_audio(video, srt, audio, out=None, model=None, language=None, video_tra
         gaps = render(pieces, dub, orig, video_len, out, tmp, fill)
         del dub, orig, low_d, low_o
 
-    lines = [f"Hız oranı: {a:.5f}  (video zamanı = oran × ses zamanı + kayma)",
+    lines = [f"Program sürümü: {VERSION}",
+             f"Hız oranı: {a:.5f}  (video zamanı = oran × ses zamanı + kayma)",
              f"Altyazıyla eşleşen döküm satırı: {rep['matched']}/{rep['total']}"]
     if rep["quality"] == "weak":
         lines.append("UYARI: eşleşme zayıf, sonucu mutlaka kontrol edin.")
@@ -1068,6 +1255,10 @@ def sync_audio(video, srt, audio, out=None, model=None, language=None, video_tra
                 if y - x > 240:
                     lines.append(f"Dikkat: video {hms(x + p['b'])} - {hms(y + p['b'])} arasında ses "
                                  "doğrulaması yok, burayı kontrol edin")
+    checks, share = audit(pieces, parts, asr, ref, a)
+    if share is not None:
+        lines.append(f"Altyazı denetimi: dublaj bölümlerinin %{share * 100:.0f}'i altyazıyla uyumlu")
+    lines.extend(checks or ["Altyazı denetimi: başka kayma önerisi bulunamadı"])
     for g0, g1 in gaps:
         lines.append(f"Boşluk: {hms(g0)} - {hms(g1)} ({g1 - g0:.1f} sn) "
                      + ("orijinal sesle dolduruldu" if fill else "sessiz"))
