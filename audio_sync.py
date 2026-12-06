@@ -554,13 +554,13 @@ def text_boundary(p, q, asr, ref, a):
         return p["u1"], max(p["u1"], q["u0"] - extra)
     rs = np.array([c["start"] for c in ref]); re_ = np.array([c["end"] for c in ref])
 
-    words = [set(w for w in re.findall(r"\w+", c["text"].lower()) if len(w) > 2) for c in ref]
+    words = [_words(c["text"]) for c in ref]
 
     def fit(c, b):
         s, e = a * c["start"] + b, a * c["end"] + b
         inter = np.minimum(re_, e) - np.maximum(rs, s)
         iou = np.clip(inter / (np.maximum(re_, e) - np.minimum(rs, s)), 0, None)
-        mine = set(w for w in re.findall(r"\w+", c["text"].lower()) if len(w) > 2)
+        mine = _words(c["text"])
         sim = 0.0                                          # aynı dilde yazı benzerliği zamanlamadan güvenilirdir
         if mine:
             for i in np.where(np.abs(rs - s) <= 4.0)[0]:
@@ -754,6 +754,62 @@ def rescue(parts, hits, asr, ref, a, win=20.0, tol=0.08):
     return parts
 
 
+def _words(t):
+    """Kelime kökleri (ilk 5 harf): Türkçe ekler yüzünden 'üzerine' ile 'üzerinde' aynı sayılır."""
+    return {w[:5] for w in re.findall(r"\w+", t.lower()) if len(w) > 2}
+
+
+def text_anchors(asr, ref, a, g0, g1, lo, hi, thr=0.5):
+    """Aynı dilde yazıdan bağlar: [g0,g1] arasındaki her dublaj satırının altyazıda benzer metni
+    yalnızca izin verilen kayma aralığında [lo,hi] aranır. Aynı kaymayı gösteren en az 3 satır bir parça
+    sayılır (çok sayıda kısa kesim olan, ses taramasının yakalayamadığı aksiyon sahneleri için).
+    -> [(kayma, u_bas, u_bit)]"""
+    rs = [c["start"] for c in ref]
+    rw = [_words(c["text"]) for c in ref]
+    order = np.argsort(rs)
+    rs = np.array(rs)[order]
+    rw = [rw[i] for i in order]
+    anchors = []
+    for c in asr:
+        u = a * c["start"]
+        if not g0 - 10 <= u <= g1 + 10:
+            continue
+        mine = _words(c["text"])
+        if not mine:
+            continue
+        i0, i1 = np.searchsorted(rs, [u + lo - 2.0, u + hi + 2.0])
+        best, bi = 0.0, None
+        for i in range(i0, i1):
+            if rw[i]:
+                j = len(mine & rw[i]) / len(mine | rw[i])
+                if j > best:
+                    best, bi = j, i
+        if bi is not None and best >= 0.05:                    # zayıf eşleşmeler yalnızca güçlü bağları destekler
+            anchors.append((u, rs[bi] - u, a * c["end"], best if len(mine) >= 2 else min(best, 0.3)))
+    found, left = [], list(anchors)
+    while True:
+        top, strong = [], 0
+        for seed in left:
+            if seed[3] < thr:
+                continue
+            grp = [x for x in left if abs(x[1] - seed[1]) <= (0.8 if x[3] >= thr else 1.3) and abs(x[0] - seed[0]) <= 150]
+            st = sum(1 for x in grp if x[3] >= thr)
+            if (st, len(grp)) > (strong, len(top)):
+                top, strong = grp, st
+        if not (strong >= 3 or (strong >= 1 and len(top) >= 5)):
+            break
+        left = [x for x in left if x not in top]
+        u0, u1 = min(x[0] for x in top) - 0.5, max(x[2] for x in top) + 0.5
+        if u1 - u0 >= 10.0:                                    # birkaç saniyelik üç satır rastlantı olabilir
+            found.append((float(np.median([x[1] for x in top])), u0, u1, len(top)))
+    chain = []                                                 # zaman çakışmayan, kayması sıralı en kalabalık kümeler
+    for f in sorted(found, key=lambda f: -f[3]):
+        if all(f[2] <= c[1] or f[1] >= c[2] for c in chain) and all(
+                (c[0] <= f[0] + 1.0) if c[1] < f[1] else (c[0] >= f[0] - 1.0) for c in chain):
+            chain.append(f)
+    return sorted(chain, key=lambda f: f[1])
+
+
 def text_fill(parts, asr, ref, a, win=30.0, step=10.0, tol=0.35):
     """Ses taramasının hiç pencere bulamadığı uzun boşluklarda (iki parça arasında kayma değişiyorsa)
     ara kaymaları dublaj satırı başlangıçları ile altyazıdan arar. Tek pencere yetmez: aynı kayma
@@ -770,11 +826,16 @@ def text_fill(parts, asr, ref, a, win=30.0, step=10.0, tol=0.35):
             lo, hi = sorted((p["b"], q["b"]))
             if g1 - g0 < 60 or hi - lo < 1.0:
                 continue
+            cover = []
+            for b, u0, u1, cnt in text_anchors(asr, ref, a, g0, g1, lo, hi):
+                if min(abs(b - p["b"]), abs(b - q["b"])) > 0.6 and lo - 1 <= b <= hi + 1:
+                    added.append({"b": float(b), "u0": u0, "u1": u1, "n": 8, "audio": False, "hits": []})
+                    cover.append((u0 - 5.0, u1 + 5.0))
             grid = np.arange(lo - 1.0, hi + 1.0, 0.1)
             good = []                                          # (başlangıç, kayma, eşleşen sayısı)
             for w0 in np.arange(g0 - 10.0, g1 - win + 10.0 + 1e-6, step):
                 x = xs[(xs >= w0) & (xs < w0 + win)]
-                if len(x) < 6:
+                if len(x) < 6 or any(w0 < c1 and w0 + win > c0 for c0, c1 in cover):
                     continue
                 hit = np.array([(np.min(np.abs(rs[None, :] - (x + b)[:, None]), axis=1) < tol).sum()
                                 for b in grid])
@@ -1025,6 +1086,11 @@ def find_cut(p, q, fd, fo, loud, hint, speech=None, lines=None):
         hi = max(lo, (q["u0"] + q["u1"]) / 2 - extra)
     else:
         lo, hi = hint
+        if hi - lo >= 40.0:
+            # iki satır/parça arasında uzun, konuşmasız ve ses kanıtı olmayan boşluk: dublaj orada hangi
+            # kaymaya ait bilinmiyor. Rastgele bir sessiz noktadan bölmek yerine aralığı orijinal sese bırak
+            # (müzik/efekt orijinalde zaten var; yanlış yerleşmiş dublaj sesi duyulmaz).
+            return lo, hi + extra
     by_lines = None
     if (acoustic and lines and "hits" in p and "hits" in q and abs(q["b"] - p["b"]) > 5
             and q["u0"] - (p["u1"] - 20.0) > 25):               # ses kanıtı uzun süre yoksa
@@ -1174,7 +1240,7 @@ def audit(pieces, parts, asr, ref, a, tol=0.4):
     return out, (ok / tot if tot else None)
 
 
-VERSION = "audio_sync 2026-12-06 f"
+VERSION = "audio_sync 2026-12-06 i"
 
 
 def hms(t):
