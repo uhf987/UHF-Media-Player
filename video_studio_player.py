@@ -2263,6 +2263,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         edit_row.addStretch(1)
         self.edit_panel.hide()
         edit_wrap = QVBoxLayout()
+        self.edit_wrap = edit_wrap
         edit_wrap.setContentsMargins(6, 0, 6, 2)
         edit_wrap.addWidget(self.edit_panel)
         main_layout.addLayout(edit_wrap)
@@ -3265,12 +3266,36 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         else:
             super().keyPressEvent(event)
 
+    def _fullscreen_gaps(self, on):
+        """Tam ekranda videonun çevresinde boşluk bırakabilecek aralık ve kenar
+        boşluklarını kapatır (çıkınca eski değerlerine döner)."""
+        self.main_layout.setSpacing(0 if on else 2)
+        if on:
+            self.edit_wrap.setContentsMargins(0, 0, 0, 0)
+        else:
+            self.edit_wrap.setContentsMargins(6, 0, 6, 2)
+
+    def _fullscreen_align(self):
+        """Tam ekranda video alanının alt kenarını pencerenin alt kenarına oturtur.
+        Pencere yerleşimi bazen 1 piksel kısa kalıp alttan pencere zemini (gri)
+        gösterir; ölçüp farkı kapatıyoruz."""
+        if not self.isFullScreen():
+            return
+        cw = self.central_widget
+        if cw.size() != self.size():
+            cw.setGeometry(0, 0, self.width(), self.height())
+        vb = self.video_border
+        gap = cw.height() - (vb.y() + vb.height())
+        if 0 < gap <= 4:
+            vb.setGeometry(vb.x(), vb.y(), vb.width(), vb.height() + gap)
+
     def toggle_fullscreen(self):
         chrome_widgets = (
             self.top_bar_widget, self.menu_bar, self.controls_panel,
             self.status_bar,
         )
         if self.isFullScreen():
+            self._fullscreen_gaps(False)
             self.showNormal()
             for w in chrome_widgets:
                 w.setVisible(True)
@@ -3278,7 +3303,10 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         else:
             for w in chrome_widgets + (self.edit_panel,):
                 w.setVisible(False)
+            self._fullscreen_gaps(True)
             self.showFullScreen()
+            for ms in (100, 400, 1000):                    # pencere yerleşimi oturunca hizala
+                QTimer.singleShot(ms, self._fullscreen_align)
         self._cmp_after_fullscreen()
         self._apply_content_margins()
         self._update_cursor_autohide()
