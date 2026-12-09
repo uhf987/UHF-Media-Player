@@ -39,8 +39,8 @@ PyQt5 + libmpv tabanlı, hafif bir video oynatıcı. Filmin sesinden **yapay zek
 - **⛶ Kırpma** — Video üzerinde şeffaf bir kutu belirir; tutamaçlarla sürükleyip istediğin alanı seçersin. Kırpılacak boyut etikette görünür. Döndürme açıksa kırpma, döndürülmüş görüntü üzerinden seçilir.
 - **✂ Kesme (trim)** — Zaman çizgisindeki başlangıç/bitiş tutamaçlarını sürükle (sürüklerken video o ana atlar). **−1s / +1s** düğmeleriyle saniye hassasiyetinde ince ayar yapılır. Başlangıç ve bitiş çevresindeki kareler film şeridinde görünür; Ctrl + fare tekerleği adımı değiştirir, kareye tıklayınca o ana gidilir.
 - **💾 Dışa aktar** — Döndürme, kırpma ve kesme **tek bir ffmpeg çağrısında** uygulanır. Sonuç, orijinalin yanına `_cropped`, `_rotated`, `_kesildi` ekleriyle (ör. `film_cropped_rotated.mp4`) kaydedilir; orijinal değişmez. Video yeniden kodlanır ama kaynağın bitrate'i korunur, ses olduğu gibi kopyalanır, taramalı kaynakların tarama tipi korunur. Uygunsa donanım kodlayıcı (NVIDIA > Intel > AMD) kullanılır, 10-bit/HDR ya da taramalı kaynaklarda ya da donanım başarısız olursa CPU'ya (libx264) düşülür. İptal edilebilir. ffmpeg yoksa oynatıcı çalışır, yalnızca dışa aktarma devre dışı kalır.
-- **📷 Ekran görüntüsü** — Mevcut kareyi (altyazılar dahil) Masaüstüne `ekran_goruntusu_<tarih>.png` olarak kaydeder.
-- **🎵 Şarkı tanıma** — Zaman çizgisindeki konumdan ~10 saniyelik ses alıp Shazam (shazamio) ile tanır. Yanındaki ✓ işaretliyse dosyayı otomatik `Sanatçı - Şarkı` olarak yeniden adlandırır; işaretli değilse yalnızca sonucu gösterir. Tanınamazsa dosyaya dokunulmaz.
+- **📷 Ekran görüntüsü** — Sol üstteki **📷 fotoğraf makinesi simgeli** düğme (ya da `Ctrl+S`) mevcut kareyi (altyazılar dahil) Masaüstüne `ekran_goruntusu_<tarih>.png` olarak kaydeder.
+- **🎵 Şarkı tanıma** — Zaman çizgisindeki konumdan ~10 saniyelik ses alıp Shazam (shazamio) ile tanır. Yanındaki ✓ işaretliyse dosyayı otomatik `Sanatçı - Şarkı` olarak yeniden adlandırır; işaretli değilse yalnızca sonucu gösterir. Tanınan "Sanatçı - Şarkı" adı otomatik panoya kopyalanır (doğrudan Google'a yapıştırılabilir). Tanınamazsa dosyaya dokunulmaz.
 - **⇄ Karşılaştırma modu** — İki videoyu (ör. orijinal ve upscale) aynı karede karşılaştırır. **Tab** ile 1 ↔ 2 geçilir, **Ctrl + tekerlek** ikisine birlikte yakınlaştırır, sol tık sürükleme görüntüyü kaydırır.
 
 ### Kısayollar
@@ -205,4 +205,4 @@ Lisansı eklemeyi unutmayın (`LICENSE` dosyası). Üçüncü taraf bileşenleri
 
 ## Sesi altyazıya göre hizalama
 
-**Araçlar > Sesi altyazıya göre hizala…** Videoya uyumlu bir altyazıyı ölçü alır, senkronu bozuk dublaj sesini parça parça yerine oturtur. Boşluklar videonun orijinal sesiyle doldurulur; çıktı `.senkron.ac3` dosyasıdır. Döküm için varsa Faster-Whisper-XXL kullanılır. Tek başına da çalışır: `python audio_sync.py`.
+Alt satırdaki **♪ Ses senk.** düğmesi Videoya uyumlu bir altyazıyı ölçü alır, senkronu bozuk dublaj sesini parça parça yerine oturtur. Boşluklar videonun orijinal sesiyle doldurulur; çıktı `.senkron.ac3` dosyasıdır. Döküm için varsa Faster-Whisper-XXL kullanılır. Tek başına da çalışır: `python audio_sync.py`.

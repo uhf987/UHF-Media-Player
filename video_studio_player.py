@@ -1872,13 +1872,15 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         bar.setFocusPolicy(Qt.NoFocus)
 
         def act(menu, text, tip="", shortcut=None, checkable=False):
+            # menu=None: menüde görünmez ama eylem (kısayol/durum) çalışmaya devam eder
             a = QAction(text, self)
             a.setCheckable(checkable)
             a.setToolTip(tip or text)
             if shortcut:
                 a.setShortcut(QKeySequence(shortcut))
                 self.addAction(a)   # menü gizliyken (tam ekran) de çalışsın
-            menu.addAction(a)
+            if menu is not None:
+                menu.addAction(a)
             return a
 
         m_file = bar.addMenu("&Dosya")
@@ -1888,9 +1890,9 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             m.setToolTipsVisible(True)
 
         self.act_open = act(m_file, "Video aç…", shortcut="Ctrl+O")
-        self.act_url = act(m_file, "Canlı yayın linki aç…", shortcut="Ctrl+L")
-        m_file.addSeparator()
-        self.screenshot_btn = act(m_file, "Ekran görüntüsü al",
+        # Menüden kaldırıldı (arayüzde düğmesi var); Ctrl+L / Ctrl+S kısayolları çalışır
+        self.act_url = act(None, "Canlı yayın linki aç…", shortcut="Ctrl+L")
+        self.screenshot_btn = act(None, "Ekran görüntüsü al",
                                   "Masaüstüne kaydedilir", shortcut="Ctrl+S")
         m_file.addSeparator()
         self.act_quit = act(m_file, "Çıkış")
@@ -1900,23 +1902,24 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.btn_ar_169 = act(m_view, "16:9 oranı",
                               "Videoyu 16:9 yap (tekrar seçince orijinale döner)", checkable=True)
         m_view.addSeparator()
-        self.btn_cmp = act(m_view, "Karşılaştırma modu",
+        # Menüden kaldırıldı: arayüzdeki karşılaştırma düğmesi bu eylemle senkron çalışır
+        self.btn_cmp = act(None, "Karşılaştırma modu",
                            "İki videoyu aynı karede karşılaştır; Tab ile 1 ↔ 2 geçiş",
                            checkable=True)
         self.btn_pin = act(m_view, "Her zaman üstte", checkable=True)
-        m_view.addSeparator()
-        self.act_fullscreen = act(m_view, "Tam ekran (videoya çift tık)")
+        # Tam ekran menüden kaldırıldı: videoya çift tık / Esc ile çalışmaya devam eder
+        self.act_fullscreen = act(None, "Tam ekran (videoya çift tık)")
 
-        self.music_id_btn = act(m_tools, "Şarkıyı tanı (Shazam)",
+        # Menüden kaldırıldı: arayüzde kendi düğmeleri var
+        self.music_id_btn = act(None, "Şarkıyı tanı (Shazam)",
                                 "Tanınamazsa dosyaya hiç dokunulmaz.")
         self.chk_auto_rename = act(
             m_tools, "Tanınınca dosyayı yeniden adlandır",
             "İşaretli değilse sadece sonucu gösterir, dosyaya dokunmaz", checkable=True)
         m_tools.addSeparator()
         self.act_audio_sync = act(
-            m_tools, "Sesi altyazıya göre hizala…",
+            None, "Sesi altyazıya göre hizala…",
             "Senkronu bozuk ses dosyasını, uyumlu altyazıyı ölçü alarak videoya oturtur")
-        m_tools.addSeparator()
         self.model_btn = act(
             m_tools, "Model ayarları…",
             "Whisper modellerini indir/seç, TranslateGemma boyutunu (4B/12B/27B) seç")
@@ -2105,10 +2108,12 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         controls_panel_layout.addWidget(self.filmstrip_row)
 
         # ---- 1. satır: [aç/kayıt]   [geri  oynat  ileri]   [ses, düzenle] ----
-        self.btn_open = win98.button("Aç", "Video Aç (Ctrl+O)", width=52)
+        self.btn_screenshot = win98.icon_button(
+            win98.camera_icon(), "Ekran görüntüsü al (Ctrl+S)\nMasaüstüne kaydedilir")
+        self.btn_screenshot.setFixedWidth(52)
         left_box = QHBoxLayout()
         self._ls_build_top_buttons(left_box)   # Link + Kayıt + saat kutusu
-        left_items = [self.btn_open, self.btn_url, self.btn_rec, self.edt_rec_time]
+        left_items = [self.btn_screenshot, self.btn_url, self.btn_rec, self.edt_rec_time]
 
         self.btn_shazam = win98.icon_button(
             win98.clef_icon(), "Şarkıyı tanı (Shazam)\nOynatılan andaki müziği tanır.")
@@ -2294,7 +2299,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self._apply_content_margins()
 
     def _connect_signals(self):
-        self.btn_open.clicked.connect(self.open_dialog)
+        self.btn_screenshot.clicked.connect(self.take_screenshot)
         self.act_open.triggered.connect(self.open_dialog)
         self.act_url.triggered.connect(self.open_stream_dialog)
         self.act_quit.triggered.connect(self.close)
@@ -2364,7 +2369,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
 
     def _fit_buttons(self):
         """Sabit genişlikli düğmelerde yazı sığmazsa genişlet."""
-        for b in (self.btn_open, self.btn_url, self.btn_rec,
+        for b in (self.btn_screenshot, self.btn_url, self.btn_rec,
                   self.btn_edit, self.subtitle_settings_btn, self.btn_export):
             need = b.fontMetrics().horizontalAdvance(b.text()) + 14
             if need > b.width() or need > b.minimumWidth():
@@ -2374,7 +2379,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         """Ok tuşlarının HER ZAMAN pencereye (ileri/geri sarma) gitmesi için
         tüm kontrol widget'larının klavye odağını kapatıyoruz."""
         for w in (
-            self.btn_open, self.btn_min, self.btn_max, self.btn_close,
+            self.btn_screenshot, self.btn_min, self.btn_max, self.btn_close,
             self.btn_shazam, self.play_btn, self.btn_compare, self.btn_edit,
             self.btn_mono_l, self.btn_mono_r, self.volume_slider,
             self.seek_slider, self.audio_combo, self.subtitle_combo,
@@ -2584,12 +2589,17 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         # başlığını güncelliyoruz. İşaretli değilse new_path == eski yol
         # olur, bu satırlar zararsız birer no-op olur.
         renamed = new_path != self.current_path
+        # "Sanatçı - Şarkı" panoya kopyalanır: doğrudan Google'a yapıştırılabilir
+        try:
+            QApplication.clipboard().setText(f"{artist} - {title}")
+        except Exception:
+            pass
         self.current_path = new_path
         self.setWindowTitle(f"UHF - {os.path.basename(new_path)}")
         if renamed:
-            self.status_label.setText(f"✓ Tanındı ve yeniden adlandırıldı: {artist} - {title}")
+            self.status_label.setText(f"✓ Tanındı ve yeniden adlandırıldı: {artist} - {title} (kopyalandı)")
         else:
-            self.status_label.setText(f"✓ Tanındı: {artist} - {title}")
+            self.status_label.setText(f"✓ Tanındı: {artist} - {title} (kopyalandı)")
         self._music_id_cleanup()
 
     def _on_music_id_not_found(self):

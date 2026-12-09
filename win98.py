@@ -150,6 +150,24 @@ def compare_icon():
     return _icon(draw, 22, 18)
 
 
+def camera_icon():
+    """Fotoğraf makinesi (ekran görüntüsü al)."""
+    def draw(p):
+        p.setPen(QPen(DARK, 1))
+        p.setBrush(DARK)
+        p.drawRect(QRectF(7.5, 2.5, 7, 3))            # vizör çıkıntısı
+        p.setBrush(SHADOW)
+        p.drawRect(QRectF(2.5, 5.5, 17, 11))          # gövde
+        p.setBrush(LIGHT)
+        p.drawEllipse(QPointF(11, 11), 4.2, 4.2)      # mercek dış halka
+        p.setBrush(NAVY)
+        p.drawEllipse(QPointF(11, 11), 2.4, 2.4)      # mercek
+        p.setPen(Qt.NoPen)
+        p.setBrush(LIGHT)
+        p.drawRect(QRectF(16.2, 7, 2, 1.4))           # flaş
+    return _icon(draw, 22, 18)
+
+
 def icon_button(icon, tip, checkable=False):
     b = button("", tip, checkable=checkable)
     b.setIcon(icon)
