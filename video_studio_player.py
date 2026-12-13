@@ -1785,6 +1785,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self._asr_worker = None      # 🎙 sesten altyazı işçisi
         self._tr_worker = None       # 🌐 canlı çeviri işçisi
         self._sync_worker = None     # 🔄 altyazı senkron işçisi
+        self._forced_worker = None   # ⚑ normal altyazıdan forced üretme işçisi
         self._dropped_srt = None     # son sürüklenip bırakılan (kullanıcının) altyazı dosyası
         self._sync_after_asr = False # referans yoksa: Whisper bitince senkronu başlat
         self._live_zombies = []      # bitmesi beklenen eski işçiler (GC'den korumak için)
@@ -1917,6 +1918,10 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             m_tools, "Tanınınca dosyayı yeniden adlandır",
             "İşaretli değilse sadece sonucu gösterir, dosyaya dokunmaz", checkable=True)
         m_tools.addSeparator()
+        self.act_forced = act(
+            m_tools, "Altyazıyı forced yap…",
+            "Normal (tam) bir altyazıdan, filmde dublajsız kalan yabancı dil konuşmalarına ait\n"
+            "satırları ayıklar -> <altyazı>.forced.srt. Altyazı filmle senkron olmalıdır.")
         self.act_audio_sync = act(
             None, "Sesi altyazıya göre hizala…",
             "Senkronu bozuk ses dosyasını, uyumlu altyazıyı ölçü alarak videoya oturtur")
@@ -2342,6 +2347,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.sync_btn.clicked.connect(self.on_sync_clicked)
         self.model_btn.triggered.connect(self.open_model_settings)
         self.act_audio_sync.triggered.connect(self.open_audio_sync)
+        self.act_forced.triggered.connect(self.on_forced_clicked)
 
         self.chk_rotate.stateChanged.connect(self._on_rotate_settings_changed)
         self.radio_cw.toggled.connect(self._on_rotate_settings_changed)
@@ -2680,11 +2686,11 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         QTimer.singleShot(400, self.populate_tracks)
 
     def _cancel_live_workers(self, wait_ms=0):
-        for w in (self._asr_worker, self._tr_worker, self._sync_worker):
+        for w in (self._asr_worker, self._tr_worker, self._sync_worker, self._forced_worker):
             if w is not None:
                 w.cancel()
                 self._retire_worker(w)
-        self._asr_worker = self._tr_worker = self._sync_worker = None
+        self._asr_worker = self._tr_worker = self._sync_worker = self._forced_worker = None
         self._live_sub_loaded = False
         if wait_ms:
             for w in list(self._live_zombies):
@@ -2968,6 +2974,93 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
     def _sync_cancelled(self):
         self._sync_cleanup()
         self.status_label.setText("Senkron iptal edildi.")
+
+    # ---- ⚑ Altyazıyı forced yap (normal altyazı -> yalnızca dublajsız yabancı konuşmalar) ----
+    def on_forced_clicked(self):
+        if LIVE is None:
+            QMessageBox.warning(self, "Eksik dosya",
+                                "live_subtitle.py bulunamadı (oynatıcıyla aynı klasörde olmalı).")
+            return
+        if self._forced_worker is not None:               # çalışıyor -> İPTAL
+            self._forced_worker.cancel()
+            self.status_label.setText("Forced üretimi iptal ediliyor…")
+            return
+        if not self.current_path or not os.path.isfile(self.current_path):
+            self.status_label.setText("Önce bir film açın.")
+            return
+        user_srt = self._dropped_srt
+        if not user_srt or not os.path.isfile(user_srt):  # sürüklenmemişse dosya seçtir
+            user_srt, _ = QFileDialog.getOpenFileName(
+                self, "Forced yapılacak (normal) altyazıyı seçin",
+                os.path.dirname(self.current_path), "Altyazı (*.srt)")
+            if not user_srt:
+                return
+            self._dropped_srt = user_srt
+        fw_err = LIVE.fw_import_error()
+        if fw_err:
+            QMessageBox.warning(self, "Ses tanıma bileşeni yüklenemedi", LIVE.fw_missing_message(fw_err))
+            return
+        mid = LIVE.selected_whisper_id()
+        model_path = LIVE.resolve_whisper(mid)
+        if model_path is None:
+            ans = QMessageBox.question(
+                self, "Whisper modeli yok",
+                f"Seçili Whisper modeli ({LIVE.whisper_label(mid)}) indirilmemiş.\n\n"
+                "Model Ayarları penceresi açılsın mı?\n(Dil tespiti için 'small' yeterlidir.)",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            if ans == QMessageBox.Yes:
+                self.open_model_settings()
+            return
+        out = LIVE.forced_path(user_srt)
+        if os.path.abspath(out) == os.path.abspath(user_srt):
+            self.status_label.setText("Bu dosya zaten forced altyazı.")
+            return
+        main, frac = None, 0.4
+        try:
+            cfg = LIVE.load_config()
+            main = cfg.get("forced_main_lang") or None
+            frac = float(cfg.get("forced_drop_frac", 0.4))
+        except Exception:
+            pass
+        w = LIVE.ForcedWorker(self.current_path, user_srt, out, self._selected_audio_ff_index(),
+                              model_path=model_path, model_label=LIVE.whisper_label(mid),
+                              ffmpeg=FFMPEG, no_window=NO_WINDOW, main_lang=main, drop_frac=frac)
+        w.progress.connect(self._forced_progress)
+        w.finished_ok.connect(self._forced_done)
+        w.failed.connect(self._forced_failed)
+        w.cancelled.connect(self._forced_cancelled)
+        self._forced_worker = w
+        self.status_label.setText("Forced üretimi başlıyor… (tekrar seçerseniz iptal eder)")
+        w.start()
+
+    def _forced_progress(self, pct, text):
+        self.status_label.setText(text + (f"  %{pct}" if pct >= 0 else ""))
+
+    def _forced_cleanup(self):
+        self._retire_worker(self._forced_worker)
+        self._forced_worker = None
+
+    def _forced_done(self, path, rep):
+        self._forced_cleanup()
+        try:
+            self.player.command("sub-add", path, "select", "Forced", rep.get("main") or "")
+        except Exception as e:
+            print("Altyazı eklenemedi:", e)
+        QTimer.singleShot(400, self.populate_tracks)
+        langs = ", ".join(LIVE.lang_label(l) for l in rep.get("foreign_langs", [])) or "-"
+        self.status_label.setText(
+            f"✓ Forced hazır: {rep['kept']}/{rep['total']} satır  "
+            f"(ana dil: {LIVE.lang_label(rep.get('main'))}, yabancı: {langs}, "
+            f"{rep['foreign_secs']:.0f} sn)  → {os.path.basename(path)}")
+
+    def _forced_failed(self, msg):
+        self._forced_cleanup()
+        self.status_label.setText("Forced üretilemedi.")
+        QMessageBox.warning(self, "Forced üretilemedi", msg)
+
+    def _forced_cancelled(self):
+        self._forced_cleanup()
+        self.status_label.setText("Forced üretimi iptal edildi.")
 
     # ---- 🌐 Translate (hedef dil seçilir, tüm altyazı çevrilir) ----
     def on_translate_clicked(self):
