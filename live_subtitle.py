@@ -1313,12 +1313,26 @@ def keep_chunk(pr, lang, dur):
 FORCED_TAG = "forced"
 
 
-def main_windows(chunks, probs, main=None, min_main=0.4, short=1.5, sure=0.85, join=0.3):
-    """Sesin ANA dilinde (dublajlı izde Türkçe) konuşulan aralıkları bulur. Yabancı dili
-    'yakalamaya' çalışmak yerine ana dili güvenle tanır; geri kalan her şey yabancı sayılır.
-    chunks: [(bas_pad, bit_pad, bas, bit)], probs: [{dil: olasılık}]. main verilmezse süreye
-    göre en baskın dil ana dil olur. Kısa ve kararsız parçalar ('Evet', 'Hı?') ana dilde sayılır.
-    -> (ana_dil, [(bas, bit)] ana dil aralıkları, {dil: süre_sn}, [(bas, bit, dil)] yabancı)"""
+def _merge(wins, gap):
+    out = []
+    for w in sorted(wins):
+        if out and w[0] - out[-1][1] <= gap:
+            out[-1] = (out[-1][0], max(out[-1][1], w[1]))
+        else:
+            out.append((w[0], w[1]))
+    return out
+
+
+def main_windows(chunks, probs, main=None, min_main=0.4, short=1.5, sure=0.85,
+                 support_win=8.0, min_support=0.0, bridge_gap=3.0):
+    """Parça başına dil olasılıklarından ana dil (dublajlı izde Türkçe) ve yabancı konuşma
+    aralıklarını çıkarır.  chunks: [(bas_pad, bit_pad, bas, bit)], probs: [{dil: olasılık}].
+    1) Ana dil olasılığı düşük parçalar 'yabancı' adayıdır; kısa ve kararsızlar ana dil sayılır.
+    2) (İsteğe bağlı, min_support > 0) Yalnız başına duran zayıf yabancı parçalar elenir:
+       çevresinde (±support_win sn) yeterli yabancı konuşma yoksa ana dil sayılır.
+       Varsayılan kapalıdır: yanlışlıkla fazla satır, eksik satırdan iyidir.
+    3) İki yabancı parça arasına sıkışmış kısa, kararsız 'ana dil' parçaları yabancı sayılır.
+    -> (ana_dil, [(bas, bit)] ana dil, {dil: süre_sn}, [(bas, bit, dil)] yabancı)"""
     secs = {}
     for c, pr in zip(chunks, probs):
         if not pr:
@@ -1330,42 +1344,98 @@ def main_windows(chunks, probs, main=None, min_main=0.4, short=1.5, sure=0.85, j
         main = max(secs, key=secs.get) if secs else None
     if main is None:
         return None, [], secs, []
-    wins, foreign = [], []
-    for c, pr in zip(chunks, probs):
-        dur = c[3] - c[2]
-        top = max(pr, key=pr.get) if pr else None
-        pm = pr.get(main, 0.0) if pr else 0.0
-        is_main = (top == main or pm >= min_main
-                   or (dur < short and pm >= 0.15 and pr[top] < sure))
-        if is_main:
-            if wins and c[2] - wins[-1][1] <= join:      # bitişik ana dil parçalarını birleştir
-                wins[-1] = (wins[-1][0], c[3])
-            else:
-                wins.append((c[2], c[3]))
-        elif top is not None:
-            foreign.append((c[2], c[3], top))
-    return main, wins, secs, foreign
-
-
-def select_forced(cues, main_wins, drop_frac=0.4):
-    """Normal altyazıdan FORCED seç: satırın süresinin en az drop_frac'ı ana dil (Türkçe)
-    konuşmayla örtüşüyorsa satır silinir, kalanlar (dublajsız yabancı konuşma) tutulur."""
-    out = []
-    j = 0
-    for c in cues:
-        dur = c["end"] - c["start"]
-        if dur <= 0:
-            out.append(c)
+    n = len(chunks)
+    dur = [c[3] - c[2] for c in chunks]
+    top = [max(pr, key=pr.get) if pr else None for pr in probs]
+    pm = [pr.get(main, 0.0) if pr else 0.0 for pr in probs]
+    fo = [top[i] is not None and not (top[i] == main or pm[i] >= min_main
+          or (dur[i] < short and pm[i] >= 0.15 and probs[i][top[i]] < sure)) for i in range(n)]
+    # 2) destek: çevredeki başka yabancı parçaların toplam süresi
+    base = fo[:]
+    for i in range(n):
+        if not base[i]:
             continue
-        while j < len(main_wins) and main_wins[j][1] <= c["start"]:
+        strong = dur[i] >= 3.0 and pm[i] < 0.05
+        sup, j = 0.0, i - 1
+        while j >= 0 and chunks[i][2] - chunks[j][3] <= support_win:
+            sup += dur[j] if base[j] else 0.0
+            j -= 1
+        j = i + 1
+        while j < n and chunks[j][2] - chunks[i][3] <= support_win:
+            sup += dur[j] if base[j] else 0.0
             j += 1
-        ov, k = 0.0, j
-        while k < len(main_wins) and main_wins[k][0] < c["end"]:
-            ov += max(0.0, min(c["end"], main_wins[k][1]) - max(c["start"], main_wins[k][0]))
-            k += 1
-        if ov / dur < drop_frac:
-            out.append(c)
-    return out
+        if not strong and sup < min_support:
+            fo[i] = False
+    # 3) iki yabancı parça arasındaki kısa kararsız parçalar
+    for i in range(1, n - 1):
+        if (not fo[i] and fo[i - 1] and fo[i + 1] and dur[i] < 2.5 and pm[i] < 0.9
+                and chunks[i][2] - chunks[i - 1][3] <= bridge_gap
+                and chunks[i + 1][2] - chunks[i][3] <= bridge_gap):
+            fo[i] = True
+    wins, foreign = [], []
+    for i in range(n):
+        c = chunks[i]
+        if fo[i]:
+            foreign.append((c[2], c[3], top[i]))
+        elif top[i] is not None:
+            wins.append((c[2], c[3]))
+    return main, _merge(wins, 0.3), secs, foreign
+
+
+def classify_cues(cues, main_wins, foreign, min_foreign=0.25, drop_main=0.4, join=1.5):
+    """Her altyazı satırı için ses analizine bakar -> (tut, belirsiz, at).
+    at       : satırın en az drop_main'ı ana dil (Türkçe) konuşmayla örtüşüyor
+    tut      : satırın en az min_foreign'ı yabancı konuşmayla örtüşüyor
+    belirsiz : geri kalan her şey: hiç konuşma tespit edilmeyen yerler (gürültülü sahnelerde
+               konuşma tespiti Türkçe dublajı da kaçırır) ve ekrandaki yazıların çevirileri
+               ('BERLİN', 'KAHİRE, MISIR': dublajda çevrilmez, forced'a girer). Bunlara
+               satırın kendi sesine bakılarak karar verilir (bkz. unknown_keep)."""
+    fw = _merge([(a, b) for a, b, _ in foreign], join)
+
+    def cov(c, ws):
+        ov = 0.0
+        for a, b in ws:
+            if b <= c["start"]:
+                continue
+            if a >= c["end"]:
+                break
+            ov += min(c["end"], b) - max(c["start"], a)
+        return ov / (c["end"] - c["start"])
+
+    keep, unknown, drop = [], [], []
+    for c in cues:
+        if c["end"] - c["start"] <= 0:
+            continue
+        t, f = cov(c, main_wins), cov(c, fw)
+        if t >= drop_main and t > f:
+            drop.append(c)
+        elif f >= min_foreign and f >= t:
+            keep.append(c)
+        else:
+            unknown.append(c)
+    return keep, unknown, drop
+
+
+def unknown_keep(pr, main, drop_main=0.5):
+    """Satırın kendi sesinden ölçülen dil olasılıkları -> satır tutulsun mu? Ana dil belirgin
+    biçimde baskınsa (olasılığı >= drop_main, ya da en olası dil ve >= 0.3) Türkçe dublaj
+    sayılıp atılır. Müzik/sessizlik/ekran yazısı gibi emin olunamayan durumlarda ve ölçüm
+    yoksa satır TUTULUR (eksik forced, fazla forced'dan kötüdür)."""
+    if not pr:
+        return True
+    pm = pr.get(main, 0.0)
+    top = max(pr, key=pr.get)
+    return not (pm >= drop_main or (top == main and pm >= 0.3))
+
+
+def cue_window(c, total, pad=0.2, min_len=0.8, max_len=20.0):
+    """Satırın ses aralığı (sn): kenarlara pad eklenir, çok kısaysa genişletilir."""
+    a, b = c["start"] - pad, c["end"] + pad
+    if b - a < min_len:
+        mid = (a + b) / 2.0
+        a, b = mid - min_len / 2.0, mid + min_len / 2.0
+    b = min(b, a + max_len)
+    return max(0.0, a), min(total, b)
 
 
 def forced_path(user_srt):
@@ -1668,43 +1738,66 @@ class TranscribeWorker(QThread):
 
 
 class ForcedWorker(TranscribeWorker):
-    """Normal bir altyazıyı FORCED altyazıya çevirir: filmin (seçili ses izinin) sesinde her
-    konuşma parçasının dilini tespit eder (yazıya DÖKMEZ, bu yüzden hızlıdır), ana dilden
-    farklı dildeki konuşmalarla örtüşen altyazı satırlarını tutar -> <altyazı>.forced.srt
-    Not: altyazı filmle senkron olmalıdır (gerekirse önce 'Altyazı senk.')."""
+    """Normal bir altyazıyı FORCED altyazıya çevirir (-> <altyazı>.forced.srt).
+    1) Sesteki konuşma parçalarının dili tespit edilir (yazıya dökülmez); ana dil Türkçe
+       konuşmayla örtüşen satırlar atılır, yabancı konuşmayla örtüşenler tutulur.
+    2) Hiç konuşma tespit edilmeyen yerlerdeki satırlar için (gürültülü sahneler) satırın
+       KENDİ zaman aralığındaki sesin dili ayrıca ölçülür; Türkçe değilse ya da emin
+       olunamıyorsa satır tutulur.
+    Altyazı filmle senkron olmalıdır (gerekirse önce 'Altyazı senk.')."""
     finished_ok = pyqtSignal(str, dict)      # forced srt yolu, rapor
+    SR = 16000
 
     def __init__(self, video, user_srt, out_path, ff_index=None, model_path=None, model_label="",
-                 ffmpeg="ffmpeg", no_window=0, main_lang=None, drop_frac=0.4):
+                 ffmpeg="ffmpeg", no_window=0, main_lang=None, min_foreign=0.25, min_support=0.0,
+                 drop_main=0.5):
         super().__init__(video, ff_index, model_path, model_label, ffmpeg, no_window, None)
         self.user_srt, self.out_path, self.main_lang = user_srt, out_path, (main_lang or None)
-        self.drop_frac = drop_frac
+        self.min_foreign, self.min_support, self.drop_main = min_foreign, min_support, drop_main
+        self._wav = self._audio = None
+        self._cache = {}
 
-    # dil tespiti pahalı: sonucu videonun yanına kaydet, tekrar denemeler anında bitsin
+    # ---- önbellek: dil analizi pahalı, sonuç videonun yanına kaydedilir (v2 dosyaları da okunur)
     def _cache_path(self):
         return _base(self.video) + ".langmap.json"
 
     def _cache_load(self):
         try:
-            d = json.load(open(self._cache_path(), encoding="utf-8"))
-            if d.get("v") == 2 and d.get("idx") == self.ff_index \
+            with open(self._cache_path(), encoding="utf-8") as f:
+                d = json.load(f)
+            if d.get("v") in (2, 3) and d.get("idx") == self.ff_index \
                     and d.get("size") == os.path.getsize(self.video):
-                return [tuple(c) for c in d["chunks"]], d["probs"]
+                d.setdefault("cue_probs", {})
+                return d
         except Exception:
             pass
-        return None
+        return {}
 
-    def _cache_save(self, chunks, probs):
+    def _cache_save(self):
         try:
-            slim = [dict(sorted(p.items(), key=lambda kv: -kv[1])[:6]) for p in probs]
-            json.dump({"v": 2, "idx": self.ff_index, "size": os.path.getsize(self.video),
-                       "chunks": chunks, "probs": slim},
-                      open(self._cache_path(), "w", encoding="utf-8"))
+            c = self._cache
+            slim = lambda p: dict(sorted(p.items(), key=lambda kv: -kv[1])[:6])   # noqa: E731
+            out = {"v": 3, "idx": self.ff_index, "size": os.path.getsize(self.video),
+                   "chunks": c.get("chunks", []), "probs": [slim(p) for p in c.get("probs", [])],
+                   "cue_probs": {k: slim(v) for k, v in c.get("cue_probs", {}).items()}}
+            with open(self._cache_path(), "w", encoding="utf-8") as f:
+                json.dump(out, f)
         except Exception:
             pass
+
+    def _audio_16k(self):
+        if self._audio is None:
+            from faster_whisper import decode_audio
+            if self._wav is None:
+                self.progress.emit(-1, "Ses çıkarılıyor…")
+                fd, self._wav = tempfile.mkstemp(suffix=".wav", prefix="uhf_forced_")
+                os.close(fd)
+                self._extract(self._wav)
+            self._audio = decode_audio(self._wav, sampling_rate=self.SR)
+        return self._audio
 
     def run(self):
-        wav = part = None
+        part = None
         try:
             cues = parse_srt(self.user_srt)
             if not cues:
@@ -1720,19 +1813,12 @@ class ForcedWorker(TranscribeWorker):
                                  + fw_missing_message(fw_err))
                 return
             from faster_whisper import WhisperModel
-            res, last_err = self._cache_load(), None
-            if res is not None:
-                self.progress.emit(-1, "Önceki dil analizi kullanılıyor…")
-            else:
-                self.progress.emit(-1, "Ses çıkarılıyor…")
-                fd, wav = tempfile.mkstemp(suffix=".wav", prefix="uhf_forced_")
-                os.close(fd)
-                self._extract(wav)
+            self._cache = self._cache_load()
             devices = ([("cuda", "float16")] if cuda_available() else []) + [("cpu", "int8")]
-            for dev, ctype in ([] if res is not None else devices):
+            result, last_err = None, None
+            for dev, ctype in devices:
                 try:
-                    res = self._detect_all(WhisperModel, wav, dev, ctype)
-                    self._cache_save(*res)
+                    result = self._analyze(WhisperModel, cues, dev, ctype)
                     break
                 except Stopped:
                     raise
@@ -1740,23 +1826,13 @@ class ForcedWorker(TranscribeWorker):
                     last_err = e
                     if dev == "cuda":
                         self.progress.emit(-1, "GPU kullanılamadı, işlemci ile devam ediliyor…")
-            if res is None:
+            if result is None:
                 self.failed.emit(f"Dil tespiti başarısız: {last_err}")
                 return
-            chunks, probs = res
-            if not chunks:
-                self.failed.emit("Seste konuşma bulunamadı.")
-                return
-
-            main, wins, secs, foreign = main_windows(chunks, probs, main=self.main_lang)
-            kept = select_forced(cues, wins, drop_frac=self.drop_frac)
-            rep = {"main": main, "secs": secs, "windows": len(foreign),
-                   "foreign_secs": sum(b - a for a, b, _ in foreign),
-                   "foreign_langs": sorted({l for _, _, l in foreign}),
-                   "kept": len(kept), "total": len(cues)}
+            kept, rep = result
             if not kept:
                 self.failed.emit(
-                    f"Tüm altyazı satırları ana dil ({lang_label(main)}) konuşmasıyla örtüşüyor; "
+                    f"Ana dil ({lang_label(rep.get('main'))}) dışında konuşma bulunamadı; "
                     "film tamamen dublajlı görünüyor, forced altyazı gerekmiyor olabilir.")
                 return
             part = self.out_path + ".part"
@@ -1769,40 +1845,79 @@ class ForcedWorker(TranscribeWorker):
         except Exception as e:
             self.failed.emit(f"Beklenmeyen hata: {e}")
         finally:
-            for p in (wav, part):
+            for p in (self._wav, part):
                 if p and os.path.exists(p):
                     try:
                         os.remove(p)
                     except OSError:
                         pass
 
-    def _detect_all(self, WhisperModel, wav, device, ctype):
-        """VAD ile konuşma parçaları + her parçanın dil olasılıkları (yazıya dökme yok)."""
-        from faster_whisper import decode_audio
-        from faster_whisper.vad import get_speech_timestamps
+    def _detect(self, model, audio, a, b):
+        _l, _p, allp = model.detect_language(audio[int(a * self.SR):int(b * self.SR)])
+        return _norm_probs(allp)
+
+    def _analyze(self, WhisperModel, cues, device, ctype):
+        SR = self.SR
+        model = None
         try:
-            from faster_whisper.vad import VadOptions
-            vopt = VadOptions(min_silence_duration_ms=300, speech_pad_ms=120)
-        except ImportError:
-            vopt = None
-        SR = 16000
-        model = WhisperModel(self.model_path, device=device, compute_type=ctype)
-        try:
-            self.progress.emit(-1, "Ses analiz ediliyor (konuşma bölgeleri)…")
-            audio = decode_audio(wav, sampling_rate=SR)
-            total = len(audio) / float(SR)
-            ts = get_speech_timestamps(audio, vopt) if vopt else get_speech_timestamps(audio)
-            chunks = plan_chunks([(t["start"] / SR, t["end"] / SR) for t in ts], total,
-                                 max_len=8.0, gap=0.2)          # küçük parça: karışık konuşma ayrışsın
-            probs = []
-            for i, (a, b, _, _) in enumerate(chunks):
-                if self._stop.is_set():
-                    raise Stopped()
-                _l, _p, allp = model.detect_language(audio[int(a * SR):int(b * SR)])
-                probs.append(_norm_probs(allp))
-                self.progress.emit(int(100 * (i + 1) / len(chunks)),
-                                   f"Diller algılanıyor ({self.model_label}, {device})…")
-            return chunks, probs
+            c = self._cache
+            # --- 1) konuşma parçaları ve dilleri (önbellekte yoksa)
+            if not c.get("chunks"):
+                model = WhisperModel(self.model_path, device=device, compute_type=ctype)
+                from faster_whisper.vad import get_speech_timestamps
+                try:
+                    from faster_whisper.vad import VadOptions
+                    vopt = VadOptions(min_silence_duration_ms=300, speech_pad_ms=120)
+                except ImportError:
+                    vopt = None
+                self.progress.emit(-1, "Ses analiz ediliyor (konuşma bölgeleri)…")
+                audio = self._audio_16k()
+                total = len(audio) / float(SR)
+                ts = get_speech_timestamps(audio, vopt) if vopt else get_speech_timestamps(audio)
+                chunks = plan_chunks([(t["start"] / SR, t["end"] / SR) for t in ts], total,
+                                     max_len=8.0, gap=0.2)
+                probs = []
+                for i, (a, b, _, _) in enumerate(chunks):
+                    if self._stop.is_set():
+                        raise Stopped()
+                    probs.append(self._detect(model, audio, a, b))
+                    self.progress.emit(int(60 * (i + 1) / max(1, len(chunks))),
+                                       f"Diller algılanıyor ({self.model_label}, {device})…")
+                c["chunks"], c["probs"] = [list(x) for x in chunks], probs
+                self._cache_save()
+            chunks = [tuple(x) for x in c["chunks"]]
+            if not chunks:
+                raise RuntimeError("Seste konuşma bulunamadı.")
+            main, wins, secs, foreign = main_windows(chunks, c["probs"], main=self.main_lang,
+                                                     min_support=self.min_support)
+            keep, unknown, drop = classify_cues(cues, wins, foreign, min_foreign=self.min_foreign)
+
+            # --- 2) konuşma tespit edilmeyen satırlar: satırın kendi sesine bak
+            cp = c.setdefault("cue_probs", {})
+            key = lambda q: f"{q['start']:.2f}-{q['end']:.2f}"          # noqa: E731
+            todo = [q for q in unknown if key(q) not in cp]
+            if todo:
+                if model is None:
+                    model = WhisperModel(self.model_path, device=device, compute_type=ctype)
+                audio = self._audio_16k()
+                total = len(audio) / float(SR)
+                for i, q in enumerate(todo):
+                    if self._stop.is_set():
+                        raise Stopped()
+                    a, b = cue_window(q, total)
+                    cp[key(q)] = self._detect(model, audio, a, b) if b - a > 0.2 else {}
+                    self.progress.emit(60 + int(39 * (i + 1) / len(todo)),
+                                       f"Konuşması tespit edilemeyen satırlar inceleniyor "
+                                       f"({i + 1}/{len(todo)})…")
+                self._cache_save()
+            unk_keep = [q for q in unknown if unknown_keep(cp.get(key(q)), main, self.drop_main)]
+            kept = sorted(keep + unk_keep, key=lambda q: q["start"])
+            rep = {"main": main, "secs": secs, "windows": len(foreign),
+                   "foreign_secs": sum(b - a for a, b, _ in foreign),
+                   "foreign_langs": sorted({l for _, _, l in foreign}),
+                   "kept": len(kept), "total": len(cues),
+                   "unknown": len(unknown), "unknown_kept": len(unk_keep)}
+            return kept, rep
         finally:
             del model                      # GPU belleği boşalsın
             import gc

@@ -30,39 +30,80 @@ def chunk(a, b):
 
 
 class ForcedTests(unittest.TestCase):
-    def test_main_windows_and_foreign(self):
-        chunks = [chunk(0, 5), chunk(5.1, 9), chunk(12, 14), chunk(20, 25)]
-        probs = [{"tr": .95}, {"tr": .9}, {"de": .9, "tr": .05}, {"tr": .8, "en": .1}]
-        main, wins, secs, foreign = L.main_windows(chunks, probs)
+    @staticmethod
+    def scene():
+        """Türkçe + 3 uzun Almanca parça (sahne) + yalnız duran kısa 'en' parçası."""
+        chunks = [chunk(0, 5), chunk(5.1, 9), chunk(12, 14.5), chunk(15, 18), chunk(18.5, 21),
+                  chunk(40, 41.1), chunk(60, 65)]
+        probs = [{"tr": .95}, {"tr": .9}, {"de": .9, "tr": .05}, {"de": .95}, {"de": .9, "tr": .02},
+                 {"en": .93, "tr": .01}, {"tr": .99}]
+        return chunks, probs
+
+    def test_scene_kept_isolated_dropped(self):
+        main, wins, secs, foreign = L.main_windows(*self.scene(), min_support=3.0)
         self.assertEqual(main, "tr")
-        self.assertEqual(wins, [(0, 9), (20, 25)])        # bitişik Türkçe parçalar birleşti
-        self.assertEqual(foreign, [(12, 14, "de")])
+        self.assertEqual([(a, b) for a, b, _ in foreign], [(12, 14.5), (15, 18), (18.5, 21)])
+        self.assertIn((0, 9), wins)
+        self.assertIn((40, 41.1), wins)                  # yalnız duran kısa 'en' Türkçe sayıldı
 
     def test_short_unsure_counts_as_main(self):
-        chunks = [chunk(0, 8), chunk(9, 9.9), chunk(10, 11.5)]
-        probs = [{"tr": .9}, {"en": .5, "tr": .3}, {"ru": .95, "tr": .01}]
-        _, wins, _, foreign = L.main_windows(chunks, probs)
-        self.assertEqual(foreign, [(10, 11.5, "ru")])     # kararsız kısa parça Türkçe sayıldı
+        chunks = [chunk(0, 8), chunk(9, 9.9)]
+        probs = [{"tr": .9}, {"en": .5, "tr": .3}]
+        _, _, _, foreign = L.main_windows(chunks, probs)
+        self.assertEqual(foreign, [])
 
     def test_explicit_main_language(self):
-        chunks = [chunk(0, 5), chunk(6, 9)]
-        probs = [{"en": .9}, {"tr": .9}]
+        chunks = [chunk(0, 5), chunk(6, 11), chunk(11.5, 16)]
+        probs = [{"en": .9}, {"tr": .95}, {"tr": .9}]
         main, wins, _, foreign = L.main_windows(chunks, probs, main="en")
-        self.assertEqual((main, wins, foreign), ("en", [(0, 5)], [(6, 9, "tr")]))
+        self.assertEqual((main, wins), ("en", [(0, 5)]))
+        self.assertEqual(len(foreign), 2)
 
-    def test_select_drops_main_language_cues(self):
+    def test_bridge_short_unsure_between_foreign(self):
+        chunks = [chunk(0, 4), chunk(4.2, 8), chunk(8.4, 9.4), chunk(9.8, 14)]
+        probs = [{"de": .95}, {"de": .9}, {"tr": .6, "de": .3}, {"de": .9}]
+        _, wins, _, foreign = L.main_windows(chunks, probs, main="tr")
+        self.assertEqual(len(foreign), 4)
+
+    def test_classify_cues(self):
+        chunks, probs = self.scene()
+        _, wins, _, foreign = L.main_windows(chunks, probs, min_support=3.0)
         cues = [{"start": 1, "end": 3, "text": "türkçe"},
-                {"start": 12.1, "end": 14, "text": "yabancı çeviri"},
-                {"start": 21, "end": 23, "text": "türkçe 2"},
-                {"start": 30, "end": 32, "text": "konuşma tespit edilmeyen"}]
-        got = L.select_forced(cues, [(0, 9), (20, 25)])
-        self.assertEqual([c["text"] for c in got], ["yabancı çeviri", "konuşma tespit edilmeyen"])
+                {"start": 12.1, "end": 14, "text": "almanca çeviri"},
+                {"start": 14.9, "end": 17, "text": "almanca 2"},
+                {"start": 30, "end": 32, "text": "konuşma tespit edilmedi"},
+                {"start": 40, "end": 41, "text": "tek başına en"}]
+        keep, unknown, drop = L.classify_cues(cues, wins, foreign)
+        self.assertEqual([c["text"] for c in keep], ["almanca çeviri", "almanca 2"])
+        self.assertEqual([c["text"] for c in unknown], ["konuşma tespit edilmedi"])
+        self.assertEqual([c["text"] for c in drop], ["türkçe", "tek başına en"])
 
-    def test_partial_overlap_threshold(self):
-        cues = [{"start": 8, "end": 12, "text": "az örtüşen"}]      # 1/4 Türkçe -> kalır
-        self.assertEqual(len(L.select_forced(cues, [(0, 9)])), 1)
-        cues = [{"start": 6, "end": 10, "text": "çok örtüşen"}]     # 3/4 Türkçe -> silinir
-        self.assertEqual(len(L.select_forced(cues, [(0, 9)])), 0)
+    def test_title_card_is_unknown_not_dropped(self):
+        chunks, probs = self.scene()
+        _, wins, _, foreign = L.main_windows(chunks, probs)
+        card = {"start": 9.3, "end": 11.8, "text": "BERLİN"}       # konuşma yok, ekran yazısı
+        keep, unknown, drop = L.classify_cues([card], wins, foreign)
+        self.assertEqual([c["text"] for c in unknown], ["BERLİN"])
+
+    def test_cue_spanning_pause_between_foreign(self):
+        chunks, probs = self.scene()
+        _, wins, _, foreign = L.main_windows(chunks, probs)
+        keep, _, _ = L.classify_cues([{"start": 13, "end": 20, "text": "duraklı uzun satır"}], wins, foreign)
+        self.assertEqual(len(keep), 1)
+
+    def test_unknown_keep(self):
+        self.assertFalse(L.unknown_keep({"tr": .9, "en": .05}, "tr"))        # Türkçe -> at
+        self.assertFalse(L.unknown_keep({"en": .4, "tr": .38}, "tr", 0.35))  # eşik üstü -> at
+        self.assertTrue(L.unknown_keep({"de": .8, "tr": .05}, "tr"))         # yabancı -> tut
+        self.assertTrue(L.unknown_keep({"pt": .2, "en": .19, "tr": .1}, "tr"))  # emin değil -> tut
+        self.assertTrue(L.unknown_keep({"tr": .2, "en": .1}, "tr"))          # müzik: düşük güven -> tut
+        self.assertTrue(L.unknown_keep({}, "tr"))                            # ölçüm yok -> tut
+
+    def test_cue_window(self):
+        self.assertEqual(L.cue_window({"start": 10, "end": 12}, 100), (9.8, 12.2))
+        a, b = L.cue_window({"start": 10, "end": 10.2}, 100)
+        self.assertAlmostEqual(b - a, 0.8)
+        self.assertEqual(L.cue_window({"start": 0, "end": 1}, 100)[0], 0.0)
 
     def test_forced_path(self):
         self.assertEqual(L.forced_path("a/film.tr.srt"), "a/film.tr.forced.srt")

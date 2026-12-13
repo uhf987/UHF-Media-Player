@@ -3015,16 +3015,18 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         if os.path.abspath(out) == os.path.abspath(user_srt):
             self.status_label.setText("Bu dosya zaten forced altyazı.")
             return
-        main, frac = None, 0.4
+        main, frac, sup, dm = None, 0.25, 0.0, 0.5
         try:
             cfg = LIVE.load_config()
             main = cfg.get("forced_main_lang") or None
-            frac = float(cfg.get("forced_drop_frac", 0.4))
+            frac = float(cfg.get("forced_min_foreign", 0.25))
+            sup = float(cfg.get("forced_min_support", 0.0))
+            dm = float(cfg.get("forced_drop_main", 0.5))
         except Exception:
             pass
         w = LIVE.ForcedWorker(self.current_path, user_srt, out, self._selected_audio_ff_index(),
                               model_path=model_path, model_label=LIVE.whisper_label(mid),
-                              ffmpeg=FFMPEG, no_window=NO_WINDOW, main_lang=main, drop_frac=frac)
+                              ffmpeg=FFMPEG, no_window=NO_WINDOW, main_lang=main, min_foreign=frac, min_support=sup, drop_main=dm)
         w.progress.connect(self._forced_progress)
         w.finished_ok.connect(self._forced_done)
         w.failed.connect(self._forced_failed)
@@ -3049,7 +3051,9 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         QTimer.singleShot(400, self.populate_tracks)
         langs = ", ".join(LIVE.lang_label(l) for l in rep.get("foreign_langs", [])) or "-"
         self.status_label.setText(
-            f"✓ Forced hazır: {rep['kept']}/{rep['total']} satır  "
+            f"✓ Forced hazır: {rep['kept']}/{rep['total']} satır "
+            f"(konuşması tespit edilemeyen {rep.get('unknown', 0)} satırdan "
+            f"{rep.get('unknown_kept', 0)}'i tutuldu)  "
             f"(ana dil: {LIVE.lang_label(rep.get('main'))}, yabancı: {langs}, "
             f"{rep['foreign_secs']:.0f} sn)  → {os.path.basename(path)}")
 
