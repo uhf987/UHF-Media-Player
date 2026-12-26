@@ -3396,6 +3396,66 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         if 0 < gap <= 4:
             vb.setGeometry(vb.x(), vb.y(), vb.width(), vb.height() + gap)
 
+    def _fit_fullscreen_to_monitor(self):
+        """Windows: tam ekran penceresini bulunduğu ekrana fiziksel piksel
+        olarak birebir oturtur ve görev çubuğunun üstüne alır. Ölçekleme (TV,
+        %150/%300 vb.) yüzünden Qt'nin boyutu ekrandan 1-2 piksel farklı
+        kalırsa Windows pencereyi tam ekran saymayıp görev çubuğunu gösterir."""
+        if sys.platform != "win32" or not self.isFullScreen() or not self.isActiveWindow():
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                            ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+            user32 = ctypes.WinDLL("user32")
+            user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+            user32.MonitorFromWindow.restype = wintypes.HANDLE
+            user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+            user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+
+            hwnd = int(self.winId())
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(info)
+            monitor = user32.MonitorFromWindow(hwnd, 2)          # MONITOR_DEFAULTTONEAREST
+            if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                return
+            r = info.rcMonitor
+            user32.SetWindowPos(hwnd, -1,                        # HWND_TOPMOST
+                                r.left, r.top, r.right - r.left, r.bottom - r.top,
+                                0x0010)                          # SWP_NOACTIVATE
+        except Exception:
+            pass
+
+    def _release_topmost(self):
+        """Tam ekrandayken başka programa geçilirse (Alt+Tab) pencereyi o
+        programın arkasına alır; "her zaman üstte" seçiliyse dokunmaz."""
+        if sys.platform != "win32" or not self.isFullScreen():
+            return
+        if QApplication.activeWindow() is not None:              # kendi penceremiz
+            return
+        if self.windowFlags() & Qt.WindowStaysOnTopHint:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.WinDLL("user32")
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+            other = user32.GetForegroundWindow()
+            if other:                                            # NOSIZE|NOMOVE|NOACTIVATE
+                user32.SetWindowPos(int(self.winId()), other, 0, 0, 0, 0, 0x0013)
+        except Exception:
+            pass
+
+    def _schedule_fullscreen_fix(self):
+        for ms in (100, 400, 1000):                    # pencere yerleşimi oturunca hizala
+            QTimer.singleShot(ms, self._fit_fullscreen_to_monitor)
+            QTimer.singleShot(ms + 50, self._fullscreen_align)
+
     def toggle_fullscreen(self):
         chrome_widgets = (
             self.top_bar_widget, self.menu_bar, self.controls_panel,
@@ -3404,6 +3464,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         if self.isFullScreen():
             self._fullscreen_gaps(False)
             self.showNormal()
+            if getattr(self, "_max_before_fs", False):
+                self.showMaximized()
             for w in chrome_widgets:
                 w.setVisible(True)
             self.edit_panel.setVisible(self.btn_edit.isChecked())
@@ -3411,9 +3473,13 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             for w in chrome_widgets + (self.edit_panel,):
                 w.setVisible(False)
             self._fullscreen_gaps(True)
+            # Çerçevesiz pencere büyütülmüş haldeyken doğrudan tam ekrana
+            # geçerse görev çubuğu görünür kalabiliyor: önce normale dön.
+            self._max_before_fs = self.isMaximized()
+            if self._max_before_fs:
+                self.showNormal()
             self.showFullScreen()
-            for ms in (100, 400, 1000):                    # pencere yerleşimi oturunca hizala
-                QTimer.singleShot(ms, self._fullscreen_align)
+            self._schedule_fullscreen_fix()
         self._cmp_after_fullscreen()
         self._apply_content_margins()
         self._update_cursor_autohide()
@@ -3502,6 +3568,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.setWindowFlags(flags)
         if was_fullscreen:
             self.showFullScreen()
+            self._schedule_fullscreen_fix()
         elif was_maximized:
             self.showMaximized()
         else:
@@ -3518,6 +3585,11 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
                 self.btn_max.setToolTip("Büyüt")
         if hasattr(self, "central_widget"):
             self._apply_content_margins()
+        if event.type() == event.ActivationChange and self.isFullScreen():
+            if self.isActiveWindow():
+                QTimer.singleShot(0, self._fit_fullscreen_to_monitor)
+            else:
+                QTimer.singleShot(100, self._release_topmost)
         super().changeEvent(event)
 
     # ------------------------------------------------- ses / altyazı track
