@@ -3430,6 +3430,21 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         except Exception:
             pass
 
+    def _clear_topmost(self):
+        """Tam ekrandan çıkınca "en üstte" durumunu geri alır (Qt bu durumu
+        bilmediği için kendisi kaldırmaz). "Her zaman üstte" seçiliyse dokunmaz."""
+        if sys.platform != "win32" or self.windowFlags() & Qt.WindowStaysOnTopHint:
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.WinDLL("user32")
+            user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+            user32.SetWindowPos(int(self.winId()), -2,           # HWND_NOTOPMOST
+                                0, 0, 0, 0, 0x0013)              # NOSIZE|NOMOVE|NOACTIVATE
+        except Exception:
+            pass
+
     def _release_topmost(self):
         """Tam ekrandayken başka programa geçilirse (Alt+Tab) pencereyi o
         programın arkasına alır; "her zaman üstte" seçiliyse dokunmaz."""
@@ -3466,6 +3481,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             self.showNormal()
             if getattr(self, "_max_before_fs", False):
                 self.showMaximized()
+            self._clear_topmost()
             for w in chrome_widgets:
                 w.setVisible(True)
             self.edit_panel.setVisible(self.btn_edit.isChecked())
