@@ -347,7 +347,11 @@ class VideoFrame(QFrame):
             win._cmp_zoom_step(1 if steps > 0 else -1)
             event.accept()
             return
-        win.adjust_volume(int(steps) * 5)
+        if win.chk_trim.isChecked():
+            # Kesme modu: tekerlek 5'er saniye sarar (aşağı = ileri)
+            win.seek_exact(-steps * 5)
+        else:
+            win.adjust_volume(int(steps) * 5)
         event.accept()
 
     def resizeEvent(self, event):
@@ -1123,6 +1127,10 @@ class CropOverlay(QWidget):
             painter.drawRect(hr)
 
     # ---- fare olayları ----
+    def wheelEvent(self, event):
+        # Kırpma katmanı açıkken de tekerlek video alanındaki gibi çalışsın
+        self.window().video_frame.wheelEvent(event)
+
     def mousePressEvent(self, event):
         if not self._active:
             return
@@ -1183,188 +1191,132 @@ class CropOverlay(QWidget):
 #  tutamaçlarıyla sürüklenerek ayarlanan aralık seçici. Sadece 0..1 arası
 #  ORAN tutar; saniyeye çevirmek için süreyi (set_duration) bilmesi gerekir.
 # --------------------------------------------------------------------------- #
-class TrimBar(QWidget):
-    changed = pyqtSignal()
-    preview_seek = pyqtSignal(float)  # 0..1 oran - sürüklenen tutamacın anlık konumu
-    MIN_GAP_RATIO = 0.005  # (süre bilinmiyorsa yedek değer)  # tutamaçların birbirine yapışmasını engeller
-    MIN_GAP_SECONDS = 0.1  # iki tutamaç arasındaki en küçük aralık (saniye)
-
-    def _min_gap(self):
-        """En küçük aralık artık ORAN değil SANİYE cinsinden: eskiden süre
-        ile orantılıydı (ör. 4 saatlik videoda ~72 sn), şimdi hep 0,1 sn."""
-        if self._duration > 0:
-            return min(0.5, self.MIN_GAP_SECONDS / self._duration)
-        return self.MIN_GAP_RATIO
+class CutBar(QWidget):
+    """Kesme modunun zaman çizgisi: kırmızı zemin, seçilen parçalar yeşil,
+    bekleyen makas işareti sarı. Tıklayıp sürükleyerek video sarılır."""
+    seek_moved = pyqtSignal(float)     # 0..1 oran (sürüklerken)
+    seek_released = pyqtSignal(float)  # 0..1 oran (bırakınca)
+    MIN_LEN = 0.1                      # en kısa parça (saniye)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMinimumHeight(20)
-        self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
-        self._start = 0.0
-        self._end = 1.0
         self._duration = 0.0
-        self._drag_mode = None       # None | "start" | "end" | "range"
-        self._drag_anchor_x = 0
-        self._drag_anchor_vals = (0.0, 1.0)
+        self._position = 0.0
+        self._pressed = False
+        self.mark = None      # ilk makas basışı (saniye)
+        self.segments = []    # [(başlangıç, bitiş)], eklenme sırasıyla
 
     def set_duration(self, seconds):
         self._duration = float(seconds) if seconds else 0.0
         self.update()
 
+    def set_position(self, seconds):
+        self._position = float(seconds or 0.0)
+        self.update()
+
     def reset(self):
-        self._start, self._end = 0.0, 1.0
+        self.mark = None
+        self.segments = []
+        self._position = 0.0
         self.update()
-        self.changed.emit()
 
-    def set_window_seconds(self, from_seconds, window_seconds):
-        """Kesme aralığını, TAM OLARAK verilen andan BAŞLAYIP ileri doğru
-        WINDOW_SECONDS uzunluğunda bir pencereye ayarlar (ör. "durduğum
-        noktadan itibaren 1 dakikalık bir şerit"). Video sonuna çok
-        yakınsa pencere kısalır (geriye taşmaz, başlangıç sabit kalır)."""
-        if self._duration <= 0:
-            self.reset()
-            return
-        start_s = max(0.0, min(from_seconds, self._duration))
-        end_s = min(self._duration, start_s + window_seconds)
-        self._start = start_s / self._duration
-        self._end = end_s / self._duration
+    def press_scissors(self, seconds, frame):
+        """İlk basışta işaret koyar, ikincide parçayı ekler. Gösterilen son
+        kare de parçaya girsin diye bitişe bir kare eklenir. Parça çok kısaysa
+        False döner (işaret yerinde kalır)."""
+        if self.mark is None:
+            self.mark = seconds
+        else:
+            if abs(seconds - self.mark) < self.MIN_LEN:
+                return False
+            a, b = sorted((self.mark, seconds))
+            b += frame
+            if self._duration > 0:
+                b = min(b, self._duration)
+            # Üst üste binen parçalar birleşir (aynı sahne iki kez çıkmasın)
+            keep = []
+            for x, y in self.segments:
+                if x <= b and y >= a:
+                    a, b = min(a, x), max(b, y)
+                else:
+                    keep.append((x, y))
+            self.segments = keep + [(a, b)]
+            self.mark = None
         self.update()
-        self.changed.emit()
+        return True
 
-    def nudge_start(self, delta_seconds):
-        """Başlangıç tutamacını SANİYE hassasiyetinde kaydırır - fareyle
-        piksel piksel sürüklemek uzun bir videoda çok kaba kalabiliyor,
-        bu tam olarak o hassasiyeti sağlıyor."""
-        if self._duration <= 0:
-            return
-        delta_ratio = delta_seconds / self._duration
-        self._start = max(0.0, min(self._start + delta_ratio, self._end - self._min_gap()))
+    def delete_at(self, seconds):
+        """Önce bekleyen işareti, yoksa bulunulan yerdeki parçayı, o da yoksa
+        en son eklenen parçayı siler."""
+        if self.mark is not None:
+            self.mark = None
+        elif self.segments:
+            for i, (a, b) in enumerate(self.segments):
+                if a <= seconds <= b:
+                    del self.segments[i]
+                    break
+            else:
+                self.segments.pop()
         self.update()
-        self.changed.emit()
-        # Sürüklemede olduğu gibi, +/- ile ayarlarken de videoyu o ana
-        # canlı olarak atlatıyoruz - senkronize, ne kestiğini görebilesin.
-        self.preview_seek.emit(self._start)
 
-    def nudge_end(self, delta_seconds):
-        if self._duration <= 0:
-            return
-        delta_ratio = delta_seconds / self._duration
-        self._end = min(1.0, max(self._end + delta_ratio, self._start + self._min_gap()))
-        self.update()
-        self.changed.emit()
-        self.preview_seek.emit(self._end)
+    def sorted_segments(self):
+        return sorted(self.segments)
 
-    def start_ratio(self):
-        return self._start
-
-    def end_ratio(self):
-        return self._end
-
-    def start_seconds(self):
-        return self._start * self._duration
-
-    def end_seconds(self):
-        return self._end * self._duration
-
-    def is_full_range(self):
-        return self._start <= 0.0005 and self._end >= 0.9995
-
-    def _handle_rects(self):
-        w = max(1, self.width() - 1)
-        x0 = int(self._start * w)
-        x1 = int(self._end * w)
-        left = QRect(x0 - 5, 1, 10, self.height() - 2)
-        right = QRect(x1 - 5, 1, 10, self.height() - 2)
-        return left, right, x0, x1
+    def _ratio(self, x):
+        return max(0.0, min(1.0, x / max(1, self.width() - 1)))
 
     def mousePressEvent(self, event):
-        if event.button() != Qt.LeftButton:
-            return
-        left, right, x0, x1 = self._handle_rects()
-        pos = event.pos()
-        if left.contains(pos):
-            self._drag_mode = "start"
-        elif right.contains(pos):
-            self._drag_mode = "end"
-        elif x0 < pos.x() < x1:
-            self._drag_mode = "range"
-            self._drag_anchor_x = pos.x()
-            self._drag_anchor_vals = (self._start, self._end)
-        else:
-            # boş bir yere tıklanınca en yakın tutamacı oraya taşı
-            w = max(1, self.width() - 1)
-            ratio = max(0.0, min(1.0, pos.x() / w))
-            if abs(ratio - self._start) <= abs(ratio - self._end):
-                self._start = min(ratio, self._end - self._min_gap())
-                self._drag_mode = "start"
-            else:
-                self._end = max(ratio, self._start + self._min_gap())
-                self._drag_mode = "end"
-            self.update()
-            self.changed.emit()
-        self._emit_preview_for_current_mode()
-
-    def _emit_preview_for_current_mode(self):
-        # Sürüklenen tutamacın (ya da aralık taşınıyorsa aralığın
-        # başlangıcının) tam olarak hangi saniyede olduğunu oynatıcıya
-        # bildiriyoruz ki kullanıcı sürüklerken filmi canlı görsün.
-        if self._drag_mode == "start":
-            self.preview_seek.emit(self._start)
-        elif self._drag_mode == "end":
-            self.preview_seek.emit(self._end)
-        elif self._drag_mode == "range":
-            self.preview_seek.emit(self._start)
+        if event.button() == Qt.LeftButton:
+            self._pressed = True
+            self.seek_moved.emit(self._ratio(event.pos().x()))
 
     def mouseMoveEvent(self, event):
-        if self._drag_mode is None:
-            return
-        w = max(1, self.width() - 1)
-        ratio = max(0.0, min(1.0, event.pos().x() / w))
-        if self._drag_mode == "start":
-            self._start = max(0.0, min(ratio, self._end - self._min_gap()))
-        elif self._drag_mode == "end":
-            self._end = min(1.0, max(ratio, self._start + self._min_gap()))
-        elif self._drag_mode == "range":
-            dx = (event.pos().x() - self._drag_anchor_x) / w
-            s0, e0 = self._drag_anchor_vals
-            span = e0 - s0
-            new_s = max(0.0, min(1.0 - span, s0 + dx))
-            self._start, self._end = new_s, new_s + span
-        self.update()
-        self.changed.emit()
-        self._emit_preview_for_current_mode()
+        if self._pressed:
+            self.seek_moved.emit(self._ratio(event.pos().x()))
 
     def mouseReleaseEvent(self, event):
-        self._drag_mode = None
+        if event.button() == Qt.LeftButton and self._pressed:
+            self._pressed = False
+            self.seek_released.emit(self._ratio(event.pos().x()))
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        painter.setRenderHint(QPainter.Antialiasing, False)
         painter.fillRect(self.rect(), win98.FACE)
-        track = QRect(0, h // 2 - 4, w, 8)
-        painter.fillRect(track, win98.LIGHT)
+        track = QRect(0, h // 2 - 5, w, 10)
+        painter.fillRect(track, QColor(200, 32, 32))
+        if self._duration > 0:
+            def px(t):
+                return int(max(0.0, min(1.0, t / self._duration)) * (w - 1))
+            for a, b in self.segments:
+                painter.fillRect(QRect(px(a), track.y(), max(2, px(b) - px(a)),
+                                       track.height()), QColor(30, 170, 60))
         win98.draw_bevel(painter, track, sunken=True)
-
-        left, right, x0, x1 = self._handle_rects()
-        selected = QRect(x0, h // 2 - 3, max(1, x1 - x0), 6)
-        painter.fillRect(selected, win98.NAVY)
-
-        for handle in (left, right):
-            painter.fillRect(handle, win98.FACE)
-            win98.draw_bevel(painter, handle)
+        if self._duration > 0:
+            if self.mark is not None:
+                painter.fillRect(QRect(px(self.mark) - 1, 0, 3, h), QColor(255, 220, 0))
+            head = QRect(px(self._position) - 4, 1, 9, h - 2)
+            painter.fillRect(head, win98.FACE)
+            win98.draw_bevel(painter, head)
         painter.end()
 
 
-# --------------------------------------------------------------------------- #
-#  FİLM ŞERİDİ (trim modu): bir tutamacın (başlangıç ya da bitiş) çevresindeki
-#  anların küçük resimlerini yan yana gösterir. Fare tekerleği tutamacı
-#  "adım" kadar ileri/geri oynatır, Ctrl+tekerlek adım boyutunu değiştirir
-#  (1 kare ... 2 dk), bir kareye tıklamak tutamacı o ana taşır.
-# --------------------------------------------------------------------------- #
+def _scissors_icon():
+    pm = QPixmap(22, 18)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setPen(QPen(QColor(0, 0, 0), 2))
+    p.drawLine(7, 6, 20, 14)
+    p.drawLine(7, 12, 20, 4)
+    p.drawEllipse(1, 1, 6, 6)
+    p.drawEllipse(1, 11, 6, 6)
+    p.end()
+    return QIcon(pm)
+
+
 def _fmt_precise(seconds):
     seconds = max(0.0, float(seconds))
     h, rem = divmod(seconds, 3600)
@@ -1393,9 +1345,9 @@ class FilmStrip(QWidget):
         self.setFocusPolicy(Qt.NoFocus)
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip(
-            "Fare tekerleği: tutamacı adım kadar ileri/geri oynat\n"
+            "Fare tekerleği: videoyu adım kadar ileri/geri oynat\n"
             "Ctrl + tekerlek: adım boyutunu değiştir\n"
-            "Bir kareye tıkla: tutamacı oraya taşı"
+            "Bir kareye tıkla: o ana git"
         )
 
     @staticmethod
@@ -1795,7 +1747,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         # Trim film şeridi: küçük resim önbelleği + arka plan işçileri
         self._thumb_cache = {}
         self._thumb_workers = []
-        self._film_step_idx = 2  # FILM_STEPS içindeki varsayılan: 1 sn
+        self._film_step_idx = 0  # FILM_STEPS içindeki varsayılan: 1 kare
         self._film_timer = QTimer(self)
         self._film_timer.setSingleShot(True)
         self._film_timer.setInterval(150)
@@ -2043,11 +1995,11 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             lbl.setAlignment(Qt.AlignCenter)
             lbl.setFixedSize(60, 20)
 
-        # ---- kesme (trim) çubuğu: makas işaretlenince zaman çizgisinin
-        # TAM ÜZERİNE biner (aynı hücrede üst üste) - kullanıcı tutamaçları
-        # doğrudan zaman çizgisi üzerinde sürükler, sürüklerken video o
-        # ana canlı olarak atlar (preview_seek sinyali).
-        self.trim_bar = TrimBar()
+        # ---- kesme (trim) çubuğu: kesme modunda zaman çizgisinin
+        # YERİNE görünür (aynı hücrede) - kırmızı zemin, yeşil parçalar;
+        # tıklayıp sürüklerken video o
+        # ana canlı olarak atlar (seek_moved sinyali).
+        self.trim_bar = CutBar()
         self.trim_bar.hide()
         seek_stack = QGridLayout()
         seek_stack.setContentsMargins(0, 0, 0, 0)
@@ -2061,54 +2013,31 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         seek_layout.addWidget(self.time_label)
         controls_panel_layout.addLayout(seek_layout)
 
-        # ---- kesme hassas ayar satırı: fareyle piksel piksel sürüklemek
-        # uzun bir videoda çok kaba kalıyor (ör. 2 saatlik bir filmde her
-        # piksel ~9 saniyeye denk gelebilir) - bu yüzden SANİYE hassasiyetinde
-        # ince ayar için küçük +/- düğmeleri ekliyoruz. Sadece kesme aktifken
-        # görünür.
-        self.lbl_trim_start = QLabel("00:00:00")
-        self.lbl_trim_end = QLabel("00:00:00")
-        self.btn_trim_start_minus = QPushButton("−1s")
-        self.btn_trim_start_plus = QPushButton("+1s")
-        self.btn_trim_end_minus = QPushButton("−1s")
-        self.btn_trim_end_plus = QPushButton("+1s")
-        for b in (self.btn_trim_start_minus, self.btn_trim_start_plus,
-                  self.btn_trim_end_minus, self.btn_trim_end_plus):
-            b.setFixedWidth(40)
-        trim_controls = QHBoxLayout()
-        trim_controls.setContentsMargins(0, 0, 0, 0)
-        trim_controls.addStretch(1)
-        trim_controls.addWidget(QLabel("Başlangıç:"))
-        trim_controls.addWidget(self.btn_trim_start_minus)
-        trim_controls.addWidget(self.lbl_trim_start)
-        trim_controls.addWidget(self.btn_trim_start_plus)
-        trim_controls.addSpacing(20)
-        trim_controls.addWidget(QLabel("Bitiş:"))
-        trim_controls.addWidget(self.btn_trim_end_minus)
-        trim_controls.addWidget(self.lbl_trim_end)
-        trim_controls.addWidget(self.btn_trim_end_plus)
-        trim_controls.addSpacing(20)
-        self.lbl_film_step = QLabel("Adım: 1 sn")
-        self.lbl_film_step.setToolTip("Film şeridinde Ctrl + fare tekerleği ile değişir")
-        trim_controls.addWidget(self.lbl_film_step)
-        trim_controls.addStretch(1)
+        # ---- kesme modu düğmeleri: makas + sil ----
+        self.btn_cut = win98.icon_button(
+            _scissors_icon(), "Makas: ilk basışta işaret koyar, ikincide parçayı seçer")
+        self.btn_cut.setFixedWidth(52)
+        self.btn_cut_delete = win98.button(
+            "Sil", "Bekleyen işareti, yoksa bulunduğun yerdeki (ya da son) parçayı siler",
+            width=52)
+        self.lbl_cut_info = QLabel("")
+        cut_controls = QHBoxLayout()
+        cut_controls.setContentsMargins(0, 0, 0, 0)
+        cut_controls.addStretch(1)
+        cut_controls.addWidget(self.btn_cut)
+        cut_controls.addWidget(self.btn_cut_delete)
+        cut_controls.addSpacing(12)
+        cut_controls.addWidget(self.lbl_cut_info)
+        cut_controls.addStretch(1)
         self.trim_controls_row = QWidget()
-        self.trim_controls_row.setLayout(trim_controls)
+        self.trim_controls_row.setLayout(cut_controls)
         self.trim_controls_row.hide()
         controls_panel_layout.addWidget(self.trim_controls_row)
 
-        # ---- film şeridi: sol başlangıç, sağ bitiş tutamacının çevresi ----
-        self.film_start = FilmStrip("Başlangıç")
-        self.film_end = FilmStrip("Bitiş")
-        self.film_start.cache = self._thumb_cache
-        self.film_end.cache = self._thumb_cache
-        film_layout = QHBoxLayout()
-        film_layout.setContentsMargins(0, 0, 0, 0)
-        film_layout.setSpacing(8)
-        film_layout.addWidget(self.film_start, 1)
-        film_layout.addWidget(self.film_end, 1)
-        self.filmstrip_row = QWidget()
-        self.filmstrip_row.setLayout(film_layout)
+        # ---- film şeridi: oynatma konumunun çevresindeki kareler ----
+        self.filmstrip_row = FilmStrip("1 kare")
+        self.filmstrip_row.CELLS, self.filmstrip_row.HALF = 9, 4
+        self.filmstrip_row.cache = self._thumb_cache
         self.filmstrip_row.hide()
         controls_panel_layout.addWidget(self.filmstrip_row)
 
@@ -2254,8 +2183,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
 
         self.chk_trim = QCheckBox("Kes")
         self.chk_trim.setToolTip(
-            "Kesme (Trim) Aralığı Seç - zaman çizgisinde başlangıç/bitiş "
-            "tutamaçlarını sürükleyip yalnızca o aralığı dışa aktarın."
+            "Kesme modu - makasla istediğin parçaları seç, "
+            "dışa aktarınca tek videoda birleşsinler."
         )
 
         self.btn_export = win98.button("Dışa aktar", "Dışa Aktar")
@@ -2355,19 +2284,13 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.radio_180.toggled.connect(self._on_rotate_settings_changed)
         self.chk_crop.stateChanged.connect(self._on_crop_toggle)
         self.chk_trim.stateChanged.connect(self._on_trim_toggle)
-        self.trim_bar.changed.connect(self._update_trim_label)
-        self.trim_bar.changed.connect(self._schedule_film_refresh)
-        self.film_start.wheel_moved.connect(lambda d: self._film_wheel("start", d))
-        self.film_end.wheel_moved.connect(lambda d: self._film_wheel("end", d))
-        self.film_start.zoom_changed.connect(self._film_zoom)
-        self.film_end.zoom_changed.connect(self._film_zoom)
-        self.film_start.time_picked.connect(lambda t: self._film_pick("start", t))
-        self.film_end.time_picked.connect(lambda t: self._film_pick("end", t))
-        self.trim_bar.preview_seek.connect(self._on_trim_preview_seek)
-        self.btn_trim_start_minus.clicked.connect(lambda: self.trim_bar.nudge_start(-1))
-        self.btn_trim_start_plus.clicked.connect(lambda: self.trim_bar.nudge_start(1))
-        self.btn_trim_end_minus.clicked.connect(lambda: self.trim_bar.nudge_end(-1))
-        self.btn_trim_end_plus.clicked.connect(lambda: self.trim_bar.nudge_end(1))
+        self.trim_bar.seek_moved.connect(self._cut_seek_moved)
+        self.trim_bar.seek_released.connect(self._cut_seek_released)
+        self.btn_cut.clicked.connect(self._on_cut_clicked)
+        self.btn_cut_delete.clicked.connect(self._on_cut_delete)
+        self.filmstrip_row.wheel_moved.connect(self._film_wheel)
+        self.filmstrip_row.zoom_changed.connect(self._film_zoom)
+        self.filmstrip_row.time_picked.connect(self._film_pick)
         self.btn_export.clicked.connect(self.do_export)
 
         self.video_frame.resized.connect(self._update_video_rect)
@@ -2393,8 +2316,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             self.audio_sync_btn,
             self.chk_rotate, self.radio_cw,
             self.radio_ccw, self.radio_180, self.chk_crop, self.chk_trim,
-            self.trim_bar, self.btn_trim_start_minus, self.btn_trim_start_plus,
-            self.btn_trim_end_minus, self.btn_trim_end_plus, self.btn_export,
+            self.trim_bar, self.btn_cut, self.btn_cut_delete, self.btn_export,
         ):
             w.setFocusPolicy(Qt.NoFocus)
 
@@ -2450,6 +2372,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.chk_trim.setChecked(False)
         self.trim_bar.hide()
         self.trim_bar.reset()
+        self._update_cut_info()
         self.btn_mono_l.setChecked(False)
         self.btn_mono_r.setChecked(False)
         self._apply_audio_pan(None)
@@ -3238,9 +3161,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             return
         target = (value / self.SEEK_RANGE) * duration
         text = f"{fmt_time(target)} / {fmt_time(duration)}"
-        if not self.chk_trim.isChecked():
-            self.lbl_pos.setText(fmt_time(target))
-            self.time_label.setText(fmt_time(duration))
+        self.lbl_pos.setText(fmt_time(target))
+        self.time_label.setText(fmt_time(duration))
         self.fs_controls.time_label.setText(text)
         now = time.monotonic()
         if now - getattr(self, "_last_live_seek", 0.0) >= 0.08:
@@ -3301,15 +3223,20 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             self.seek_slider.setValue(max(0, min(self.SEEK_RANGE, pos)))
             self.seek_slider.blockSignals(False)
 
-        # Kesme (trim) modu aktifken zaman etiketi seçili aralığı gösterir
-        # (_update_trim_label), normal oynatma zamanını değil.
-        if self.chk_trim.isChecked():
-            if duration:
-                self.trim_bar.set_duration(duration)
-            self._update_trim_label()
-        else:
-            self.lbl_pos.setText(fmt_time(current))
-            self.time_label.setText(fmt_time(duration))
+        self.lbl_pos.setText(fmt_time(current))
+        self.time_label.setText(fmt_time(duration))
+        if (self.chk_trim.isChecked() and duration and current is not None
+                and time.monotonic() >= getattr(self, "_seek_hold_until", 0.0)):
+            self.trim_bar.set_duration(duration)
+            self.trim_bar.set_position(current)
+            # Kareler yalnızca video dururken yenilenir (oynarken çok ağır)
+            try:
+                paused = bool(self.player.pause)
+            except Exception:
+                paused = False
+            if (paused and abs(current - self.filmstrip_row._center) > 0.002
+                    and not self._film_timer.isActive()):
+                self._film_timer.start()
 
         try:
             self.play_btn.setText("▶" if self.player.pause else "⏸")
@@ -3807,42 +3734,29 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
     def _on_trim_toggle(self, *_):
         checked = self.chk_trim.isChecked()
         self.trim_bar.setVisible(checked)
+        # Kırmızı çizgi normal çubuğun yerini alır
+        self.seek_slider.setVisible(not checked)
         self.trim_controls_row.setVisible(checked)
         self.filmstrip_row.setVisible(checked)
         if checked:
+            self._film_step_idx = 0  # her açılışta 1 kare
             try:
-                duration = self.player.duration
+                self.trim_bar.set_duration(self.player.duration)
+                self.trim_bar.set_position(self.player.time_pos)
             except Exception:
-                duration = None
-            try:
-                current = self.player.time_pos or 0.0
-            except Exception:
-                current = 0.0
-            if duration:
-                self.trim_bar.set_duration(duration)
-                # Tam olarak durduğun/izlediğin noktadan BAŞLAYIP ileri
-                # doğru 1 dakikalık bir şerit aç - tüm videoyu seçili
-                # göstermek yerine, "makas"ı aktif ettiğin andan itibaren
-                # küçük, kullanışlı bir aralık.
-                self.trim_bar.set_window_seconds(current, 60.0)
-            else:
-                self.trim_bar.reset()
-        self._update_trim_label()
-        if checked:
+                pass
+            self._update_cut_info()
             self._schedule_film_refresh()
         else:
             self._cancel_thumb_workers()
 
-    # ------------------------------------------------------------------ #
-    #  FİLM ŞERİDİ mantığı
-    # ------------------------------------------------------------------ #
-    # Adım boyutları (saniye); 0 = tam 1 kare (videonun kare hızından).
-    FILM_STEPS = [0, 0.5, 1.0, 5.0, 30.0, 120.0]
+    def _current_time(self):
+        try:
+            return self.player.time_pos
+        except Exception:
+            return None
 
-    def _film_step_seconds(self):
-        s = self.FILM_STEPS[self._film_step_idx]
-        if s > 0:
-            return s
+    def _frame_seconds(self):
         try:
             fps = float(self.player.container_fps or 0)
         except Exception:
@@ -3851,28 +3765,90 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             fps = 25.0
         return 1.0 / fps
 
+    def seek_exact(self, amount, mode="relative"):
+        try:
+            self.player.command("seek", amount, mode + "+exact")
+        except Exception:
+            pass
+
+    def _cut_seek_moved(self, ratio):
+        self.is_seeking = True
+        duration = self.trim_bar._duration
+        if not duration:
+            return
+        self.trim_bar.set_position(ratio * duration)
+        self.lbl_pos.setText(fmt_time(ratio * duration))
+        now = time.monotonic()
+        if now - getattr(self, "_last_live_seek", 0.0) >= 0.08:
+            self._last_live_seek = now
+            try:
+                self.player.command("seek", ratio * duration, "absolute+keyframes")
+            except Exception:
+                pass
+
+    def _cut_seek_released(self, ratio):
+        duration = self.trim_bar._duration
+        if duration:
+            self.trim_bar.set_position(ratio * duration)
+            self.seek_exact(ratio * duration, "absolute")
+        self.is_seeking = False
+        self._seek_hold_until = time.monotonic() + 0.4
+
+    def _on_cut_clicked(self):
+        current = self._current_time()
+        if current is None:
+            return
+        ok = self.trim_bar.press_scissors(current, self._frame_seconds())
+        self._update_cut_info()
+        if not ok:
+            self.lbl_cut_info.setText("Bitiş, işaretten biraz uzakta olmalı")
+
+    def _on_cut_delete(self):
+        current = self._current_time()
+        self.trim_bar.delete_at(current if current is not None else -1.0)
+        self._update_cut_info()
+
+    def _update_cut_info(self):
+        segments = self.trim_bar.segments
+        total = sum(b - a for a, b in segments)
+        parts = []
+        if segments:
+            parts.append(f"{len(segments)} parça, toplam {fmt_time_hms(total)}")
+        if self.trim_bar.mark is not None:
+            parts.append(f"İşaret: {fmt_time_hms(self.trim_bar.mark)}")
+        self.lbl_cut_info.setText("  |  ".join(parts) or "Parça seçilmedi")
+
+    # ------------------------------------------------------------------ #
+    #  FİLM ŞERİDİ mantığı
+    # ------------------------------------------------------------------ #
+    # Adım boyutları (saniye); 0 = tam 1 kare (videonun kare hızından).
+    FILM_STEPS = [0, 0.5, 1.0, 5.0, 30.0, 120.0]
+
+    def _film_step_seconds(self):
+        return self.FILM_STEPS[self._film_step_idx] or self._frame_seconds()
+
     def _film_step_text(self):
         s = self.FILM_STEPS[self._film_step_idx]
-        return "Adım: 1 kare" if s == 0 else f"Adım: {s:g} sn"
+        return "1 kare" if s == 0 else f"{s:g} sn"
 
-    def _film_wheel(self, which, direction):
-        delta = self._film_step_seconds() * direction
-        if which == "start":
-            self.trim_bar.nudge_start(delta)
-        else:
-            self.trim_bar.nudge_end(delta)
+    def _film_wheel(self, direction):
+        try:
+            self.player.pause = True
+        except Exception:
+            pass
+        self.seek_exact(self._film_step_seconds() * direction)
 
-    def _film_pick(self, which, t):
-        if which == "start":
-            self.trim_bar.nudge_start(t - self.trim_bar.start_seconds())
-        else:
-            self.trim_bar.nudge_end(t - self.trim_bar.end_seconds())
+    def _film_pick(self, t):
+        try:
+            self.player.pause = True
+        except Exception:
+            pass
+        self.seek_exact(t, "absolute")
 
     def _film_zoom(self, direction):
         # direction +1 = daha ince adım (liste başına doğru)
         self._film_step_idx = max(0, min(len(self.FILM_STEPS) - 1,
                                          self._film_step_idx - direction))
-        self.lbl_film_step.setText(self._film_step_text())
         self._refresh_filmstrips()
 
     def _schedule_film_refresh(self, *_):
@@ -3893,25 +3869,19 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             duration = 0.0
         if duration <= 0:
             return
-        step = self._film_step_seconds()
-        self.lbl_film_step.setText(self._film_step_text())
-        self.film_start.set_view(self.trim_bar.start_seconds(), step, duration)
-        self.film_end.set_view(self.trim_bar.end_seconds(), step, duration)
+        strip = self.filmstrip_row
+        strip._title = self._film_step_text()
+        strip.set_view(self._current_time() or 0.0, self._film_step_seconds(), duration)
 
         if len(self._thumb_cache) > 600:
             self._thumb_cache.clear()
 
-        lists = [(0, self.film_start.ordered_valid_times()),
-                 (1, self.film_end.ordered_valid_times())]
         jobs, seen = [], set()
-        for rank in range(FilmStrip.CELLS):
-            for sid, times in lists:
-                if rank < len(times):
-                    t = times[rank]
-                    k = FilmStrip.key(t)
-                    if k not in self._thumb_cache and k not in seen:
-                        seen.add(k)
-                        jobs.append((sid, t))
+        for t in strip.ordered_valid_times():
+            k = FilmStrip.key(t)
+            if k not in self._thumb_cache and k not in seen:
+                seen.add(k)
+                jobs.append((0, t))
 
         for w in list(self._thumb_workers):
             w.cancel()
@@ -3931,8 +3901,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         pm = QPixmap()
         if pm.loadFromData(data):
             self._thumb_cache[FilmStrip.key(t)] = pm
-            self.film_start.update()
-            self.film_end.update()
+            self.filmstrip_row.update()
 
     def closeEvent(self, event):
         if not self._ls_confirm_close():      # kayıt sürüyorsa kapatmaya izin verme
@@ -3946,31 +3915,6 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         for w in list(self._thumb_workers):
             w.wait(1500)
         super().closeEvent(event)
-
-    def _update_trim_label(self):
-        if not self.chk_trim.isChecked():
-            return
-        start_s = self.trim_bar.start_seconds()
-        end_s = self.trim_bar.end_seconds()
-        self.lbl_pos.setText(fmt_time(start_s))
-        self.time_label.setText(fmt_time(end_s))
-        self.lbl_trim_start.setText(fmt_time_hms(start_s))
-        self.lbl_trim_end.setText(fmt_time_hms(end_s))
-
-    def _on_trim_preview_seek(self, ratio):
-        """Kullanıcı trim tutamacını sürüklerken çağrılır: videoyu o ana
-        canlı olarak atlatır, böylece hangi sahnede olduğu görülür."""
-        try:
-            duration = self.player.duration
-        except Exception:
-            duration = None
-        if not duration:
-            return
-        try:
-            self.player.pause = True
-            self.player.time_pos = max(0.0, min(duration, ratio * duration))
-        except Exception:
-            pass
 
     def _compute_display_rect(self) -> QRect:
         if not self.native_w or not self.native_h:
@@ -4110,6 +4054,28 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         ]
         return maps
 
+    def _joined_maps(self, count, video_filters):
+        """Parçaları uç uca ekleyen filtre grafiği. Altyazı akışları bu
+        yolda taşınamaz."""
+        maps = self._get_export_stream_maps()
+        video = maps[1]
+        has_audio = any(t.get("type") == "audio" for t in self._last_tracks or [])
+        audio = maps[3].rstrip("?") if has_audio else None
+        graph, pads = [], ""
+        for i in range(count):
+            graph.append(f"[{i}:{video.split(':', 1)[1]}]setpts=PTS-STARTPTS[v{i}]")
+            pads += f"[v{i}]"
+            if audio:
+                graph.append(f"[{i}:{audio.split(':', 1)[1]}]asetpts=PTS-STARTPTS[a{i}]")
+                pads += f"[a{i}]"
+        graph.append(f"{pads}concat=n={count}:v=1:a={1 if audio else 0}[vc]"
+                     + ("[ac]" if audio else ""))
+        graph.append(f"[vc]{','.join(video_filters) or 'null'}[vout]")
+        out = ["-filter_complex", ";".join(graph), "-map", "[vout]"]
+        if audio:
+            out += ["-map", "[ac]"]
+        return out
+
     def _get_source_bitrate(self, path):
         def probe(entries):
             try:
@@ -4231,21 +4197,14 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
 
         do_rotate = self.chk_rotate.isChecked()
         do_crop = self.chk_crop.isChecked() and self.crop_overlay.crop_ratio() is not None
-        do_trim = self.chk_trim.isChecked() and not self.trim_bar.is_full_range()
+        segments = self.trim_bar.sorted_segments() if self.chk_trim.isChecked() else []
+        do_trim = bool(segments)
 
         if not do_rotate and not do_crop and not do_trim:
             QMessageBox.information(self, "Bilgi",
                                      "Ne döndürme, ne kırpma, ne de kesme (trim) "
                                      "seçili. Uygulanacak bir işlem yok.")
             return
-
-        trim_start = trim_end = None
-        if do_trim:
-            trim_start = self.trim_bar.start_seconds()
-            trim_end = self.trim_bar.end_seconds()
-            if trim_end - trim_start < 0.1:
-                QMessageBox.warning(self, "Hata", "Kesme aralığı çok kısa.")
-                return
 
         if not check_ffmpeg():
             QMessageBox.critical(
@@ -4336,7 +4295,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self._export_output_path = output_path
         self._export_preserve_interlace = preserve_interlace
         self._export_field_order = field_order if preserve_interlace else None
-        self._export_trim = (trim_start, trim_end) if do_trim else None
+        self._export_segments = segments
 
         # Donanım kodlayıcılarda (nvenc/qsv/amf) taramalı (interlaced)
         # kodlama VE 10-bit+ (çoğu HDR HEVC/AV1 kaynağı) girdi desteği
@@ -4369,10 +4328,10 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         #      adımdaki anahtar kareyle gerçek hedef an arasındaki birkaç
         #      saniyelik farkı KARE HASSASİYETİYLE kapatır. Zaten yeniden
         #      kodladığımız için bu küçük parçayı çözmek neredeyse anlık.
-        trim = getattr(self, "_export_trim", None)
+        segments = getattr(self, "_export_segments", [])
+        joined = len(segments) > 1
         cmd = [FFMPEG, "-y"]
-        if trim:
-            trim_start, trim_end = trim
+        if segments:
             # NOT: Daha önce burada "-ss BÜYÜK -i dosya -ss KÜÇÜK" şeklinde
             # iki aşamalı bir seek vardı ("hızlı kabaca atla + ince ayarla"
             # tekniği). Bu, video AKIŞINI OLDUĞU GİBİ KOPYALAYARAK (-c copy)
@@ -4385,8 +4344,10 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             # İki aşamalı yöntem, kaynağa/konteynere göre birkaç saniye
             # ERKEN başlama hatasına yol açabiliyordu - tek aşamalı seek
             # bunu ortadan kaldırır.
-            cmd += ["-ss", f"{trim_start:.3f}", "-i", self.current_path,
-                    "-t", f"{max(0.0, trim_end - trim_start):.3f}"]
+            # Her parça, aynı dosyanın ayrı bir girdisi olarak açılır
+            for start, end in segments:
+                cmd += ["-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
+                        "-i", self.current_path]
         else:
             cmd += ["-i", self.current_path]
 
@@ -4400,10 +4361,12 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             # donanım kodlayıcılarla ilgili format uyumsuzluğu
             # hatalarını daha güvenilir şekilde önlüyor.
             video_filters.append("format=yuv420p")
-        if video_filters:
-            cmd += ["-filter:v", ",".join(video_filters)]
-
-        cmd += self._get_export_stream_maps()
+        if joined:
+            cmd += self._joined_maps(len(segments), video_filters)
+        else:
+            if video_filters:
+                cmd += ["-filter:v", ",".join(video_filters)]
+            cmd += self._get_export_stream_maps()
 
         if hw_encoder and bitrate:
             bufsize = bitrate * 2
@@ -4439,7 +4402,12 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
                 cmd += ["-r", source_fps]
             cmd += ["-fps_mode", "cfr"]
 
-        cmd += ["-pix_fmt", "yuv420p", "-c:a", "copy", "-map_metadata", "0", output_path]
+        # Birleştirilen ses yeniden kodlanmak zorunda, tek parçada kopyalanır
+        audio = ["-c:a", "aac", "-b:a", "256k"] if joined else ["-c:a", "copy"]
+        cmd += ["-pix_fmt", "yuv420p", *audio, "-map_metadata", "0"]
+        if segments:
+            cmd += ["-map_chapters", "-1"]
+        cmd.append(output_path)
         return cmd, bool(hw_encoder and bitrate)
 
     def _start_export(self, filters, output_path, use_hw: bool):
