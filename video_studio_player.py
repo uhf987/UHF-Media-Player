@@ -2410,7 +2410,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.btn_screenshot.setFixedWidth(52)
         left_box = QHBoxLayout()
         self._ls_build_top_buttons(left_box)   # Link + Kayıt + saat kutusu
-        left_items = [self.btn_screenshot, self.btn_url, self.btn_rec, self.edt_rec_time]
+        left_items = [w for w in (self.btn_screenshot, self.btn_url, self.btn_dl,
+                                  self.btn_rec, self.edt_rec_time) if w is not None]
 
         self.btn_shazam = win98.icon_button(
             win98.clef_icon(), "Şarkıyı tanı (Shazam)\nOynatılan andaki müziği tanır.")
@@ -2681,6 +2682,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
     def _fit_buttons(self):
         """Sabit genişlikli düğmelerde yazı sığmazsa genişlet."""
         for b in (self.btn_screenshot, self.btn_url, self.btn_rec,
+                  *([self.btn_dl] if self.btn_dl else []),
                   self.btn_edit, self.subtitle_settings_btn, self.btn_export,
                   self.btn_lossless):
             need = b.fontMetrics().horizontalAdvance(b.text()) + 14

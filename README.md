@@ -2,16 +2,21 @@
 
 PyQt5 + libmpv tabanlı, hafif bir video oynatıcı. Filmin sesinden **yapay zekâ ile altyazı üretir** ve bunu **bağlamı dikkate alarak Türkçeye çevirir**. Her şey yerel çalışır: ses, altyazı ve çeviri internete gönderilmez.
 
-> Altyazı özellikleri üç dosyadan oluşur: `video_studio_player.py` (oynatıcı ve arayüz), `live_subtitle.py` (Whisper, çeviri, model yönetimi) ve `subtitle_sync.py` (altyazı senkronlama). Canlı yayın açma ve kayıt `live_stream.py`, link indirme (yt-dlp) `link_download.py` ve `dl_tools.py` içindedir.
+> Altyazı özellikleri üç dosyadan oluşur: `video_studio_player.py` (oynatıcı ve arayüz), `live_subtitle.py` (Whisper, çeviri, model yönetimi) ve `subtitle_sync.py` (altyazı senkronlama). Canlı yayın açma ve kayıt `live_stream.py`, link indirme (yt-dlp) `link_download.py` (motor), `download_window.py` (pencere) ve `dl_tools.py` içindedir.
 
 ## Özellikler
 
 - **🔗 Canlı yayın (m3u8)** — Üst çubukta 📂'nin yanındaki 🔗 düğmesi link penceresini açar. Linki yapıştır (panoda bir http linki varsa hazır gelir), **▶ Oynat**'a bas; yayın doğrudan oynatıcıda açılır. Link 403 hatası veriyorsa pencerenin **Gelişmiş** bölümüne `Referer` (yayının bulunduğu site adresi) ve `User-Agent` yazılır; aynı bilgi hem oynatmada hem kayıtta kullanılır. Son girilen link ve gelişmiş ayarlar hatırlanır. Yayın kesilirse (ör. sunucu bağlantıyı kapatırsa) oynatıcı kendiliğinden duraklamaz, yayına otomatik yeniden bağlanır (üst üste 5 başarısız denemeden sonra yayının bittiğini bildirir). Tampon boşalırsa durum çubuğunda "Tampon dolduruluyor…" yazar.
-- **⬇ İndir ve aç (YouTube / m3u8 / mp4 linki)** — 🔗 penceresinde linki yapıştırıp **⬇ İndir ve aç**'a bas. Video yt-dlp ile yerel bir dosyaya indirilir (kalite seçilebilir: 1080p, en iyi, 720p, 480p ya da yalnızca ses), bitince oynatıcıda açılır. Artık normal bir dosya olduğu için ✂ kesme, 💾 dışa aktarma, 🎙 altyazı, 🌐 çeviri ve 🔄 senkron çalışır. **Akış:** linki ver → indir → 🎙 (ya da hazırsa doğrudan) → 🌐 → Türkçe altyazıyla izle. Notlar:
+- **⬇ İndirme (YouTube / m3u8 / mp4 linki)** — Üst çubuktaki **İndir** düğmesi (ya da 🔗 penceresindeki **⬇ İndir…**) indirme penceresini açar. Pencere video izlemeyi engellemez, kapatılsa da indirme sürer. Video yt-dlp ile yerel bir dosyaya indirilir; dosya olduğu için ✂ kesme, 💾 dışa aktarma, 🎙 altyazı, 🌐 çeviri ve 🔄 senkron çalışır. Notlar:
+  - **Kalite:** varsayılan **En iyi**. Link yapıştırılınca videoda gerçekten bulunan çözünürlükler büyükten küçüğe listelenir, en altta **Yalnızca ses (mp3)** vardır.
+  - **Hız:** Normal (tek bağlantı) · Hızlı (8 parça) · Çok hızlı (16 parça + aria2c, varsayılan). aria2c yalnızca düz dosyalarda (mp4 vb.) kullanılır; m3u8/DASH parçalarını yt-dlp kendisi paralel indirir.
+  - **⚡ AUTO:** açıkken kopyaladığın her link kendiliğinden kuyruğa girer (En iyi kalitede; "Yalnızca ses" seçiliyse mp3). Açtığın anda panoda duran link indirilmez. AUTO ile inenler kendiliğinden açılmaz. Program her açıldığında kapalıdır.
+  - **Kuyruk:** indirmeler sırayla yapılır; iptal, yeniden dene, kaldır, klasörü aç, oynat.
+  - Aynı adda dosya varsa yenisi `film (2).mp4` olarak kaydedilir; yarım kalan indirme aynı linkle kaldığı yerden devam eder. Liste linkinden yalnızca ilk video iner.
   - YouTube'un **elle yazılmış** İngilizce altyazısı varsa birlikte indirilir ve `film.ai.en.srt` adıyla kaydedilir; 🎙'u beklemeden doğrudan 🌐 çeviriye geçilir. Otomatik (makine) altyazıları kasıtlı olarak alınmaz (satırları tekrarlıdır); altyazı yoksa 🎙 Whisper ile üretilir.
-  - Araçlar (`yt-dlp`, `deno`, gerekirse `ffmpeg`) ilk kullanımda program klasöründeki `bin` klasörüne (yazılamıyorsa `%LOCALAPPDATA%\UHFDownloader\bin`) indirilir ve günde bir kendiliğinden güncellenir. Oynatıcının yanında `ffmpeg.exe` varsa o kullanılır. UHF Downloader kuruluysa aynı `bin` klasörünü paylaşırlar.
+  - Araçlar (`yt-dlp`, `deno`, `aria2c`, gerekirse `ffmpeg`) ilk kullanımda program klasöründeki `bin` klasörüne (yazılamıyorsa `%LOCALAPPDATA%\UHFDownloader\bin`) indirilir ve günde bir kendiliğinden güncellenir. Oynatıcının yanında `ffmpeg.exe` varsa o kullanılır. UHF Downloader kuruluysa aynı `bin` klasörünü paylaşırlar.
   - Firefox kuruluysa YouTube'un "bot değilim" doğrulaması için Firefox çerezleri kendiliğinden kullanılır (okunamazsa çerezsiz denenir).
-  - İndirme sürerken 🔗 düğmesi ilerlemeyi (⬇ 42%) gösterir; basınca iptal sorar. Program kapatılırken de sorar. Canlı (bitmemiş) yayınlar indirilemez: onları ▶ Oynat ile açıp ● ile kaydet.
+  - İndirme sürerken **İndir** düğmesi ilerlemeyi (⬇ 42%) gösterir. Program kapatılırken de sorar. Canlı (bitmemiş) yayınlar indirilemez: onları ▶ Oynat ile açıp ● ile kaydet.
   - DRM korumalı içerik indirilemez. İndirdiğin içeriğin telif haklarına ve sitenin kullanım koşullarına uymak sana aittir.
 - **● Kayıt** — Kırmızı ● düğmesi o anki canlı yayını ffmpeg ile `-c copy` (yeniden kodlama yok, kalite kaybı yok) diske kaydeder. Basınca başlar (düğme yanıp sönen **■ KAYIT** olur, yanında süre ve dosya boyutu görünür), tekrar basınca dosya düzgünce kapatılır. Kayıt sürerken yayın bu pencerede oynamaya devam eder. Bu sırada başka bir video açarsan (📂, sürükle-bırak ya da dosyaya çift tıklama) ya da 🔗 ile başka bir yayın açarsan, o **ayrı yeni bir pencerede** açılır; kayıt yapan pencere ve kayıt hiç etkilenmez. Kayıt sürerken program **kapatılamaz**: pencereyi kapatmaya çalışırsan uyarı çıkar, önce ■ KAYIT ile kaydı durdurman gerekir. **Sağ tık:** kayıt klasörünü seç/aç, biçimi seç (`.ts` varsayılan, `.mkv`, `.mp4`). Başarısız olursa nedeni ve (403/404 için) ne yapılacağı gösterilir.
 
@@ -140,7 +145,7 @@ Programı başka bilgisayara taşımak bu dosyaları taşımaz; her kullanıcı 
 
 ## Elle exe oluşturma (PyInstaller)
 
-`video_studio_player.py`, `win98.py` (Windows 98 görünümü), `live_stream.py`, `link_download.py`, `dl_tools.py` ve `live_subtitle.py` aynı klasörde olmalıdır.
+`video_studio_player.py`, `win98.py` (Windows 98 görünümü), `live_stream.py`, `link_download.py`, `download_window.py`, `dl_tools.py` ve `live_subtitle.py` aynı klasörde olmalıdır.
 
 ```bash
 pyinstaller --onedir --windowed --noupx --name UHF --icon=icon.ico --add-data "icon.ico;." video_studio_player.py
