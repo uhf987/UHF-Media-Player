@@ -177,6 +177,7 @@ except Exception as _async_err:  # pragma: no cover
 # ⇄ Karşılaştırma (A/B) modu: iki videoyu aynı karede, sol tık basılı = 2. video
 from compare_mode import CompareModeMixin  # noqa: E402
 import win98  # noqa: E402  (Windows 98 görünümü)
+from lossless import Cancelled, LosslessCut  # noqa: E402
 # 🔗 canlı yayın (m3u8) açma + ● kayıt
 from live_stream import LiveStreamMixin  # noqa: E402
 
@@ -1767,20 +1768,133 @@ class FullscreenControls(QWidget):
         self._owner.keyPressEvent(event)
 
 
+BITMAP_SUBS = ("hdmv_pgs_subtitle", "pgssub", "dvd_subtitle", "dvdsub",
+               "dvb_subtitle", "dvbsub", "xsub")
+
+
+def _ass_seconds(text):
+    h, m, sec = text.strip().split(":")
+    return int(h) * 3600 + int(m) * 60 + float(sec)
+
+
+def _ass_time(seconds):
+    cs = int(round(seconds * 100))
+    return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
+
+
+def _prepare_burn_ass(source, stream, folder, segments, delay, scale, pos, aspect):
+    """Altyazıyı videoya gömülecek "burn.ass" dosyasına çevirir: gecikme,
+    boyut ve konum ayarı uygulanır, zamanlar kesilen parçalara göre kaydırılır.
+    stream None ise source harici altyazı dosyasıdır. Gömülecek satır
+    kalmazsa False döner."""
+    plain = False  # SRT/VTT gibi stilsiz kaynak mı?
+    if stream is None:
+        plain = not source.lower().endswith((".ass", ".ssa"))
+        with open(source, "rb") as f:
+            raw = f.read()
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            text = raw.decode("utf-16")
+        else:
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = raw.decode("cp1254", errors="replace")  # Türkçe Windows
+        source = os.path.join(folder, "input" + os.path.splitext(source)[1])
+        with open(source, "w", encoding="utf-8") as f:
+            f.write(text)
+        maps = []
+    else:
+        maps = ["-map", f"0:{stream[0]}"]
+        plain = stream[1] not in ("ass", "ssa")
+    converted = os.path.join(folder, "full.ass")
+    result = subprocess.run(
+        [FFMPEG, "-v", "error", "-y", "-i", source, *maps, converted],
+        capture_output=True, creationflags=NO_WINDOW)
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode("utf-8", "replace")[-800:])
+
+    # Her parçanın çıktıdaki başlangıcı: kendisinden öncekilerin toplamı
+    parts, offset = [], 0.0
+    for start, end in segments or [(0.0, float("inf"))]:
+        parts.append((start, end, offset))
+        offset += end - start
+
+    factor = scale / 100.0
+    if plain:
+        factor *= min(1.0, aspect / (16 / 9)) ** 0.5  # dikey videoda taşmasın
+    lines, events, height = [], 0, 288.0
+    with open(converted, encoding="utf-8-sig") as f:
+        for line in f.read().splitlines():
+            if line.startswith("PlayResX:") and plain:
+                line = f"PlayResX: {max(1, round(288 * aspect))}"
+            elif line.startswith("PlayResY:"):
+                height = float(line.split(":")[1])
+            elif line.startswith("Style:"):
+                fields = line.split(",")
+                fields[2] = f"{float(fields[2]) * factor:.1f}"
+                if pos != 100:
+                    fields[-2] = str(int(int(fields[-2]) + (100 - pos) / 100 * height))
+                line = ",".join(fields)
+            elif line.startswith("Dialogue:"):
+                layer, begin, finish, rest = line.split(",", 3)
+                begin, finish = _ass_seconds(begin) + delay, _ass_seconds(finish) + delay
+                for start, end, offset in parts:
+                    a, b = max(begin, start), min(finish, end)
+                    if b - a >= 0.01:
+                        lines.append(f"{layer},{_ass_time(offset + a - start)},"
+                                     f"{_ass_time(offset + b - start)},{rest}")
+                        events += 1
+                continue
+            lines.append(line)
+    with open(os.path.join(folder, "burn.ass"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return events > 0
+
+
+def _numbered_path(stem, ext):
+    """stem-1.ext, stem-2.ext... içinden ilk boş olanı (üstüne yazılmasın)."""
+    n = 1
+    while os.path.exists(f"{stem}-{n}{ext}"):
+        n += 1
+    return f"{stem}-{n}{ext}"
+
+
+class LosslessWorker(QThread):
+    progress = pyqtSignal(int)
+    finished_ok = pyqtSignal(bool, float, bool)  # kare hassas, fazla sn, hatasız
+    finished_err = pyqtSignal(str)
+
+    def __init__(self, *args):
+        super().__init__()
+        self.job = LosslessCut(*args, progress=self.progress.emit)
+
+    def run(self):
+        try:
+            self.finished_ok.emit(*self.job.run())
+        except Cancelled:
+            pass
+        except Exception as e:
+            self.finished_err.emit(str(e))
+
+    def cancel(self):
+        self.job.cancel()
+
+
 class ExportWorker(QThread):
     finished_ok = pyqtSignal(str)
     finished_err = pyqtSignal(str)
 
-    def __init__(self, cmd, output_path):
+    def __init__(self, cmd, output_path, cwd=None):
         super().__init__()
         self.cmd = cmd
+        self.cwd = cwd  # gömülecek altyazı bu klasörden okunur
         self.output_path = output_path
         self.process = None
 
     def run(self):
         try:
             self.process = subprocess.Popen(
-                self.cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                self.cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=self.cwd,
                 creationflags=NO_WINDOW, text=True, encoding="utf-8", errors="replace",
             )
             out, _ = self.process.communicate()
@@ -2437,6 +2551,18 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         )
 
         self.btn_export = win98.button("Dışa aktar", "Dışa Aktar")
+        self.chk_burn = QCheckBox("Altyazıyı göm")
+        self.chk_burn.setToolTip(
+            "Seçili altyazıyı görüntünün üstüne kalıcı olarak yaz (Dışa aktar)")
+
+        self.btn_lossless = win98.button(
+            "Kayıpsız", "Seçili parçaları görüntüyü yeniden kodlamadan dışa aktar")
+        export_buttons = QWidget()
+        export_column = QVBoxLayout(export_buttons)
+        export_column.setContentsMargins(0, 0, 0, 0)
+        export_column.setSpacing(2)
+        export_column.addWidget(self.btn_export)
+        export_column.addWidget(self.btn_lossless)
 
         self.edit_panel = QFrame()
         self.edit_panel.setFrameStyle(QFrame.StyledPanel | QFrame.Sunken)
@@ -2446,7 +2572,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         edit_row.addStretch(1)
         for w in (self.chk_rotate, self.radio_cw, self.radio_ccw, self.radio_180,
                   win98.separator(), self.chk_crop, self.chk_trim,
-                  win98.separator(), self.btn_export):
+                  self.chk_burn,
+                  win98.separator(), export_buttons):
             edit_row.addWidget(w)
         edit_row.addStretch(1)
         self.edit_panel.hide()
@@ -2546,6 +2673,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.filmstrip_row.zoom_changed.connect(self._film_zoom)
         self.filmstrip_row.time_picked.connect(self._film_pick)
         self.btn_export.clicked.connect(self.do_export)
+        self.btn_lossless.clicked.connect(self.do_lossless_export)
 
         self.video_frame.resized.connect(self._update_video_rect)
         self.crop_overlay.changed.connect(self._update_dim_label)
@@ -2553,7 +2681,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
     def _fit_buttons(self):
         """Sabit genişlikli düğmelerde yazı sığmazsa genişlet."""
         for b in (self.btn_screenshot, self.btn_url, self.btn_rec,
-                  self.btn_edit, self.subtitle_settings_btn, self.btn_export):
+                  self.btn_edit, self.subtitle_settings_btn, self.btn_export,
+                  self.btn_lossless):
             need = b.fontMetrics().horizontalAdvance(b.text()) + 14
             if need > b.width() or need > b.minimumWidth():
                 b.setFixedWidth(max(b.minimumWidth(), need))
@@ -2571,7 +2700,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             self.chk_rotate, self.radio_cw,
             self.radio_ccw, self.radio_180, self.chk_crop, self.chk_trim,
             self.trim_bar, self.btn_cut, self.btn_cut_delete, self.btn_scenes,
-            self.scene_lane, self.btn_export,
+            self.scene_lane, self.chk_burn, self.btn_export, self.btn_lossless,
         ):
             w.setFocusPolicy(Qt.NoFocus)
 
@@ -4256,6 +4385,11 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             event.ignore()
             return
         self._reset_scenes()
+        self._cleanup_burn()
+        running = getattr(self, "_lossless_thread", None)
+        if running and running.isRunning():
+            running.cancel()
+            running.wait(5000)
         self._cmp_shutdown()
         if self._audio_sync_win is not None:
             self._audio_sync_win.shutdown()
@@ -4401,6 +4535,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             # ffmpeg'in hata vermeden devam etmesini sağlar.
             "-map", "0:s?", "-c:s", "copy",
         ]
+        if getattr(self, "_burn_dir", None):
+            del maps[4:]
         return maps
 
     def _joined_maps(self, count, video_filters):
@@ -4536,6 +4672,129 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
     # ------------------------------------------------------------------ #
     #  DIŞA AKTARMA (tek ffmpeg çağrısında kırpma + döndürme) - video_studio.py
     # ------------------------------------------------------------------ #
+    def do_lossless_export(self):
+        if not self.current_path or not self.native_w:
+            return
+        if getattr(self, "_lossless_worker", None):
+            return
+        segments = self._cut_segments() if self.chk_trim.isChecked() else []
+        problem = None
+        if self.chk_burn.isChecked():
+            problem = ("Altyazı gömmek görüntüyü yeniden kodlamayı gerektirir. "
+                       "\"Altyazıyı göm\" işaretini kaldır ya da \"Dışa aktar\"ı kullan.")
+        elif self.chk_rotate.isChecked() or self.chk_crop.isChecked():
+            problem = ("Döndürme ve kırpma görüntüyü yeniden kodlamayı gerektirir. "
+                       "Kayıpsız için bu ikisinin işaretini kaldır ya da "
+                       "\"Dışa aktar\"ı kullan.")
+        elif not segments:
+            problem = "Önce Kes modunda en az bir parça seç."
+        elif not check_ffmpeg():
+            problem = "ffmpeg bulunamadı."
+        if problem:
+            QMessageBox.information(self, "Kayıpsız", problem)
+            return
+        try:
+            self.player.pause = True
+        except Exception:
+            pass
+
+        maps = self._get_export_stream_maps()
+        has_audio = any(t.get("type") == "audio" for t in self._last_tracks or [])
+        video = maps[1].split(":", 1)[1]
+        audio = maps[3].rstrip("?").split(":", 1)[1] if has_audio else None
+        base, ext = os.path.splitext(self.current_path)
+        output = _numbered_path(base + "_kayipsiz", ext or ".mp4")
+
+        worker = LosslessWorker(FFMPEG, FFPROBE, self.current_path, output,
+                                segments, video, audio)
+        dialog = QProgressDialog("Kayıpsız dışa aktarılıyor...", "İptal", 0, 100, self)
+        dialog.setWindowTitle("Kayıpsız")
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        worker.progress.connect(lambda v: dialog.setValue(min(99, v)))
+        dialog.canceled.connect(worker.cancel)
+
+        def finished():
+            self._lossless_worker = None
+            dialog.blockSignals(True)
+            dialog.close()
+            dialog.deleteLater()
+
+        def succeeded(exact, extra, clean):
+            text = f"Kaydedildi:\n{output}\n\n"
+            if exact:
+                text += "Seçtiğin karelerden tam olarak kesildi."
+            else:
+                text += ("Bu videoda kareye tam kesim yapılamadı; parçalar en yakın "
+                         f"anahtar kareden başlatıldı (toplam {extra:.1f} sn fazla).")
+            if not clean:
+                text += ("\n\nBirleşim yerlerinde görüntü bozulabilir. Kontrol et, "
+                         "sorun varsa \"Dışa aktar\"ı kullan.")
+            finished()
+            QMessageBox.information(self, "Kayıpsız", text)
+
+        def failed(message):
+            finished()
+            QMessageBox.critical(self, "Hata",
+                                 f"Kayıpsız dışa aktarma başarısız oldu:\n\n{message}")
+
+        worker.finished_ok.connect(succeeded)
+        worker.finished_err.connect(failed)
+        worker.finished.connect(
+            lambda: worker.job.cancelled and finished())
+        self._lossless_worker = worker
+        self._lossless_thread = worker  # thread bitene kadar referans kalsın
+        dialog.setValue(0)
+        dialog.show()
+        worker.start()
+
+    def _setup_burn(self, segments, aspect):
+        """Seçili altyazıyı gömmeye hazırlar; olmazsa uyarıp False döner."""
+        sid = self.subtitle_combo.currentData()
+        try:
+            track = next((t for t in self.player.track_list
+                          if t.get("type") == "sub" and t.get("id") == sid), None)
+        except Exception:
+            track = None
+        if track is None:
+            QMessageBox.information(self, "Altyazıyı göm",
+                                    "Önce altyazı listesinden bir altyazı seç.")
+            return False
+        if (track.get("codec") or "") in BITMAP_SUBS:
+            QMessageBox.information(
+                self, "Altyazıyı göm",
+                "Seçili altyazı resim tabanlı (PGS/VobSub); şimdilik yalnızca "
+                "metin altyazılar (SRT, ASS vb.) gömülebiliyor.")
+            return False
+        if track.get("external"):
+            source, stream = track.get("external-filename"), None
+        else:
+            source = os.path.abspath(self.current_path)
+            stream = (track.get("ff-index"), track.get("codec"))
+        try:
+            delay = float(self.player.sub_delay or 0)
+        except Exception:
+            delay = 0.0
+        self._burn_dir = tempfile.mkdtemp(prefix="uhf_altyazi_")
+        try:
+            found = _prepare_burn_ass(source, stream, self._burn_dir, segments, delay,
+                                      self.sub_scale, self.sub_pos, aspect)
+        except Exception as e:
+            QMessageBox.critical(self, "Hata", f"Altyazı hazırlanamadı:\n\n{e}")
+            return False
+        if not found:
+            QMessageBox.information(self, "Altyazıyı göm",
+                                    "Seçtiğin bölümlerde altyazı satırı yok.")
+        return found
+
+    def _cleanup_burn(self):
+        folder = getattr(self, "_burn_dir", None)
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
+            self._burn_dir = None
+
     def do_export(self):
         if not self.current_path or not self.native_w:
             return
@@ -4549,10 +4808,13 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         segments = self._cut_segments() if self.chk_trim.isChecked() else []
         do_trim = bool(segments)
 
-        if not do_rotate and not do_crop and not do_trim:
+        do_burn = self.chk_burn.isChecked()
+        self._cleanup_burn()
+
+        if not do_rotate and not do_crop and not do_trim and not do_burn:
             QMessageBox.information(self, "Bilgi",
-                                     "Ne döndürme, ne kırpma, ne de kesme (trim) "
-                                     "seçili. Uygulanacak bir işlem yok.")
+                                     "Döndürme, kırpma, kesme ya da altyazı gömme "
+                                     "seçili değil. Uygulanacak bir işlem yok.")
             return
 
         if not check_ffmpeg():
@@ -4629,14 +4891,26 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
                 filters.append("hflip")
                 filters.append("vflip")
 
-        base, ext = os.path.splitext(self.current_path)
+        if do_burn:
+            # Döndürme/kırpmadan SONRA eklenir: yazı düz ve kadrajın içinde kalır
+            aspect = self.native_w / self.native_h
+            if do_crop:
+                aspect = w / h
+            if rotate_mode in ("cw", "ccw"):
+                aspect = 1 / aspect
+            if not self._setup_burn(segments, aspect):
+                return
+            filters.append("ass=burn.ass")
+
+        base, ext = os.path.splitext(os.path.abspath(self.current_path))
         ext = ext if ext else ".mp4"
         suffix = (
             ("_cropped" if do_crop else "")
             + ("_rotated" if do_rotate else "")
             + ("_kesildi" if do_trim else "")
+            + ("_altyazili" if do_burn else "")
         )
-        output_path = f"{base}{suffix}{ext}"
+        output_path = _numbered_path(base + suffix, ext)
 
         # Sonraki export'ta (ya da donanım kodlayıcı başarısız olup CPU'ya
         # düşerken) tekrar kullanmak için sakla.
@@ -4771,7 +5045,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.progress.setMinimumDuration(0)
         self.progress.canceled.connect(self._cancel_export)
 
-        self.worker = ExportWorker(cmd, output_path)
+        self.worker = ExportWorker(cmd, output_path, getattr(self, "_burn_dir", None))
         self.worker.finished_ok.connect(self._export_done)
         self.worker.finished_err.connect(self._export_failed)
         self.worker.start()
@@ -4787,12 +5061,17 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             self.worker.cancel()
 
     def _export_done(self, output_path):
+        self._cleanup_burn()
         if self.progress:
+            # close() "canceled" sinyali de yollar; iptal sanılmasın
+            self.progress.blockSignals(True)
             self.progress.close()
         QMessageBox.information(self, "Tamamlandı", f"Video başarıyla kaydedildi:\n{output_path}")
 
     def _export_failed(self, message):
         if self.progress:
+            # close() "canceled" sinyali de yollar; iptal sanılmasın
+            self.progress.blockSignals(True)
             self.progress.close()
         if getattr(self, "_export_cancelled", False):
             self.status_label.setText("Dışa aktarma iptal edildi.")
