@@ -96,7 +96,7 @@ from PyQt5.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PyQt5.QtGui import (  # noqa: E402
     QPainter, QColor, QPen, QRegion, QCursor, QIcon, QPixmap, QKeySequence,
 )
-from PyQt5.QtWidgets import (  # noqa: E402
+from PyQt5.QtWidgets import (QDoubleSpinBox,   # noqa: E402
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QFrame, QPushButton, QSlider, QLabel, QComboBox, QSizePolicy, QDialog,
     QDialogButtonBox, QStyle, QStyleOptionSlider, QCheckBox, QRadioButton,
@@ -1208,6 +1208,7 @@ class CutBar(QWidget):
         self._pressed = False
         self.mark = None      # ilk makas basışı (saniye)
         self.segments = []    # [(başlangıç, bitiş)], eklenme sırasıyla
+        self.scenes = []      # küp şeridinde seçilen sahneler
 
     def set_duration(self, seconds):
         self._duration = float(seconds) if seconds else 0.0
@@ -1220,6 +1221,7 @@ class CutBar(QWidget):
     def reset(self):
         self.mark = None
         self.segments = []
+        self.scenes = []
         self._position = 0.0
         self.update()
 
@@ -1291,7 +1293,7 @@ class CutBar(QWidget):
         if self._duration > 0:
             def px(t):
                 return int(max(0.0, min(1.0, t / self._duration)) * (w - 1))
-            for a, b in self.segments:
+            for a, b in self.segments + self.scenes:
                 painter.fillRect(QRect(px(a), track.y(), max(2, px(b) - px(a)),
                                        track.height()), QColor(30, 170, 60))
         win98.draw_bevel(painter, track, sunken=True)
@@ -1302,6 +1304,226 @@ class CutBar(QWidget):
             painter.fillRect(head, win98.FACE)
             win98.draw_bevel(painter, head)
         painter.end()
+
+
+def _merge_segments(segments):
+    """Üst üste binen ya da uç uca değen parçaları birleştirir (sıralı)."""
+    out = []
+    for a, b in sorted(segments):
+        if out and a <= out[-1][1] + 0.001:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+class SceneLane(QWidget):
+    """Algılanan sahneler renkli küpler olarak. Tıkla: seç/bırak. Sağ tık:
+    sadece o sahneye git. Küpler arasındaki çizgiyi sürükle: sınırı ayarla.
+    Tekerlek: yakınlaştır/uzaklaştır."""
+    selection_changed = pyqtSignal()
+    jump = pyqtSignal(float)       # saniye
+    dragging = pyqtSignal(float)   # sınır sürüklenirken (saniye)
+    drag_done = pyqtSignal(float)
+    GRAB = 4                       # çizgiyi tutma payı (piksel)
+    MIN_LEN = 0.04                 # en kısa sahne (saniye)
+    COLORS = [QColor(70, 110, 190), QColor(200, 130, 40), QColor(140, 80, 170),
+              QColor(40, 140, 150), QColor(180, 70, 100)]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(30)
+        self.setMouseTracking(True)
+        self.setToolTip("Tıkla: sahneyi seç/bırak  |  Sağ tık: sahneye git\n"
+                        "Çizgiyi sürükle: sınırı ayarla  |  Tekerlek: yakınlaştır")
+        self.reset()
+
+    def reset(self):
+        self.edges = []        # [0, sınır1, ..., süre]
+        self.selected = set()  # seçili sahne numaraları
+        self._view = (0.0, 1.0)
+        self._position = 0.0
+        self._drag = None
+        self.update()
+
+    def set_scenes(self, boundaries, duration):
+        self.reset()
+        edges = [0.0]
+        for t in sorted(boundaries):
+            if t - edges[-1] >= self.MIN_LEN and duration - t >= self.MIN_LEN:
+                edges.append(t)
+        self.edges = edges + [duration]
+        # Küpler tıklanabilecek genişlikte olsun diye gerekirse yakın başla
+        fit = max(1, self.width() // 40)
+        self._set_view(0.0, duration * min(1.0, fit / self.count()))
+
+    def count(self):
+        return max(0, len(self.edges) - 1)
+
+    def selected_segments(self):
+        return [(self.edges[i], self.edges[i + 1]) for i in sorted(self.selected)]
+
+    def scene_at(self, t):
+        for i in range(self.count()):
+            if self.edges[i] <= t < self.edges[i + 1]:
+                return i
+        return None
+
+    def set_position(self, t):
+        t = float(t or 0.0)
+        moved = abs(t - self._position) > 0.001
+        self._position = t
+        a, b = self._view
+        # Konum görünen pencereden çıkarsa pencere onu izler
+        if moved and self._drag is None and self.edges and not a <= t <= b:
+            self._set_view(t - (b - a) * 0.1, b - a)
+        self.update()
+
+    def _set_view(self, start, length):
+        duration = self.edges[-1]
+        length = max(min(duration, 2.0), min(duration, length))
+        start = max(0.0, min(duration - length, start))
+        self._view = (start, start + length)
+        self.update()
+
+    def _x(self, t):
+        a, b = self._view
+        return int(round((t - a) / (b - a) * (self.width() - 1)))
+
+    def _t(self, x):
+        a, b = self._view
+        return a + max(0.0, min(1.0, x / max(1, self.width() - 1))) * (b - a)
+
+    def _edge_near(self, x):
+        near = [(abs(self._x(self.edges[i]) - x), i) for i in range(1, self.count())]
+        near = [n for n in near if n[0] <= self.GRAB]
+        return min(near)[1] if near else None
+
+    def wheelEvent(self, event):
+        if not self.edges:
+            return
+        a, b = self._view
+        anchor = self._t(event.pos().x())
+        factor = 0.8 ** (event.angleDelta().y() / 120)
+        self._set_view(anchor - (anchor - a) * factor, (b - a) * factor)
+        event.accept()
+
+    def mousePressEvent(self, event):
+        if not self.edges:
+            return
+        x = event.pos().x()
+        if event.button() == Qt.LeftButton:
+            self._drag = self._edge_near(x)
+            if self._drag is not None:
+                return
+        i = self.scene_at(self._t(x))
+        if i is None:
+            return
+        if event.button() == Qt.LeftButton:
+            self.selected ^= {i}
+            self.selection_changed.emit()
+        self.jump.emit(self.edges[i])
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        x = event.pos().x()
+        if self._drag is None:
+            near = self.edges and self._edge_near(x) is not None
+            self.setCursor(Qt.SplitHCursor if near else Qt.PointingHandCursor)
+            return
+        i = self._drag
+        self.edges[i] = max(self.edges[i - 1] + self.MIN_LEN,
+                            min(self.edges[i + 1] - self.MIN_LEN, self._t(x)))
+        self.update()
+        self.selection_changed.emit()
+        self.dragging.emit(self.edges[i])
+
+    def mouseReleaseEvent(self, event):
+        if self._drag is not None:
+            t = self.edges[self._drag]
+            self._drag = None
+            self.drag_done.emit(t)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        w, h = self.width(), self.height()
+        painter.fillRect(self.rect(), QColor(24, 24, 24))
+        a, b = self._view
+        for i in range(self.count()):
+            left, right = self.edges[i], self.edges[i + 1]
+            if right < a or left > b:
+                continue
+            x0, x1 = self._x(left), self._x(right)
+            rect = QRect(x0 + 1, 2, max(1, x1 - x0 - 1), h - 4)
+            chosen = i in self.selected
+            painter.fillRect(rect, QColor(30, 190, 60) if chosen
+                             else self.COLORS[i % len(self.COLORS)])
+            painter.setPen(QColor(255, 255, 255))
+            if chosen:
+                painter.drawRect(rect.adjusted(0, 0, -1, -1))
+            if rect.width() >= 24:
+                painter.drawText(rect, Qt.AlignCenter,
+                                 ("✓" if chosen else "") + str(i + 1))
+        if self.edges and a <= self._position <= b:
+            painter.fillRect(QRect(self._x(self._position) - 1, 0, 2, h),
+                             QColor(255, 255, 255))
+        painter.end()
+
+
+class SceneWorker(QThread):
+    """ffmpeg'in 'scene' puanıyla sahne geçişlerini bulur."""
+    progress = pyqtSignal(float)   # işlenen saniye
+    done = pyqtSignal(list)        # geçiş zamanları (saniye)
+    failed = pyqtSignal(str)
+
+    def __init__(self, path, video_map, sensitivity):
+        super().__init__()
+        self.path = path
+        self.video_map = video_map
+        self.sensitivity = sensitivity
+        self.proc = None
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+
+    def run(self):
+        # İkinci (boş) çıktı yalnızca ilerleme bilgisinin düzenli akması için
+        graph = (f"[{self.video_map}]split[x][y];"
+                 f"[x]scale=320:-2,select='gt(scene,{self.sensitivity:.2f})',showinfo[s];"
+                 "[y]scale=32:-2[p]")
+        cmd = [FFMPEG, "-hide_banner", "-nostats", "-progress", "pipe:1",
+               "-i", self.path, "-filter_complex", graph,
+               "-map", "[s]", "-fps_mode", "passthrough", "-f", "null", "-",
+               "-map", "[p]", "-f", "null", "-"]
+        times, tail = [], []
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                creationflags=NO_WINDOW, text=True, encoding="utf-8", errors="replace")
+            if self.cancelled:
+                self.proc.terminate()
+            for line in self.proc.stdout:
+                found = re.search(r"Parsed_showinfo.*pts_time:\s*([0-9.]+)", line)
+                if found:
+                    times.append(float(found.group(1)))
+                elif line.startswith("out_time_us="):
+                    value = line.split("=", 1)[1].strip()
+                    if value.isdigit():
+                        self.progress.emit(int(value) / 1e6)
+                tail = (tail + [line])[-15:]
+            self.proc.wait()
+        except Exception as e:
+            self.failed.emit(str(e))
+            return
+        if self.cancelled:
+            return
+        if self.proc.returncode == 0:
+            self.done.emit(times)
+        else:
+            self.failed.emit("".join(tail))
 
 
 def _scissors_icon():
@@ -2013,6 +2235,19 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         seek_layout.addWidget(self.time_label)
         controls_panel_layout.addLayout(seek_layout)
 
+        # ---- sahne küpleri: zaman çizgisinin hemen altında ----
+        self.scene_lane = SceneLane()
+        scene_layout = QHBoxLayout()
+        scene_layout.setContentsMargins(0, 0, 0, 0)
+        scene_layout.setSpacing(seek_layout.spacing())
+        scene_layout.addSpacing(self.lbl_pos.width())
+        scene_layout.addWidget(self.scene_lane, 1)
+        scene_layout.addSpacing(self.time_label.width())
+        self.scene_row = QWidget()
+        self.scene_row.setLayout(scene_layout)
+        self.scene_row.hide()
+        controls_panel_layout.addWidget(self.scene_row)
+
         # ---- kesme modu düğmeleri: makas + sil ----
         self.btn_cut = win98.icon_button(
             _scissors_icon(), "Makas: ilk basışta işaret koyar, ikincide parçayı seçer")
@@ -2020,12 +2255,26 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.btn_cut_delete = win98.button(
             "Sil", "Bekleyen işareti, yoksa bulunduğun yerdeki (ya da son) parçayı siler",
             width=52)
+        self.btn_scenes = win98.button(
+            "Sahne analizi", "Sahne geçişlerini otomatik bul", width=100)
+        self.spin_scene = QDoubleSpinBox()
+        self.spin_scene.setRange(0.01, 1.00)
+        self.spin_scene.setSingleStep(0.01)
+        self.spin_scene.setValue(0.10)
+        self.spin_scene.setFixedWidth(58)
+        self.spin_scene.setFocusPolicy(Qt.NoFocus)
+        self.spin_scene.lineEdit().setFocusPolicy(Qt.NoFocus)
+        self.spin_scene.setToolTip(
+            "Hassasiyet: küçük değer daha çok sahne, büyük değer daha az sahne bulur")
         self.lbl_cut_info = QLabel("")
         cut_controls = QHBoxLayout()
         cut_controls.setContentsMargins(0, 0, 0, 0)
         cut_controls.addStretch(1)
         cut_controls.addWidget(self.btn_cut)
         cut_controls.addWidget(self.btn_cut_delete)
+        cut_controls.addSpacing(12)
+        cut_controls.addWidget(self.btn_scenes)
+        cut_controls.addWidget(self.spin_scene)
         cut_controls.addSpacing(12)
         cut_controls.addWidget(self.lbl_cut_info)
         cut_controls.addStretch(1)
@@ -2288,6 +2537,11 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.trim_bar.seek_released.connect(self._cut_seek_released)
         self.btn_cut.clicked.connect(self._on_cut_clicked)
         self.btn_cut_delete.clicked.connect(self._on_cut_delete)
+        self.btn_scenes.clicked.connect(self._on_scene_analyze)
+        self.scene_lane.selection_changed.connect(self._on_scene_selection)
+        self.scene_lane.jump.connect(self._scene_jump)
+        self.scene_lane.dragging.connect(self._scene_dragging)
+        self.scene_lane.drag_done.connect(self._scene_jump)
         self.filmstrip_row.wheel_moved.connect(self._film_wheel)
         self.filmstrip_row.zoom_changed.connect(self._film_zoom)
         self.filmstrip_row.time_picked.connect(self._film_pick)
@@ -2316,7 +2570,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             self.audio_sync_btn,
             self.chk_rotate, self.radio_cw,
             self.radio_ccw, self.radio_180, self.chk_crop, self.chk_trim,
-            self.trim_bar, self.btn_cut, self.btn_cut_delete, self.btn_export,
+            self.trim_bar, self.btn_cut, self.btn_cut_delete, self.btn_scenes,
+            self.scene_lane, self.btn_export,
         ):
             w.setFocusPolicy(Qt.NoFocus)
 
@@ -2372,6 +2627,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.chk_trim.setChecked(False)
         self.trim_bar.hide()
         self.trim_bar.reset()
+        self._reset_scenes()
         self._update_cut_info()
         self.btn_mono_l.setChecked(False)
         self.btn_mono_r.setChecked(False)
@@ -3229,6 +3485,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
                 and time.monotonic() >= getattr(self, "_seek_hold_until", 0.0)):
             self.trim_bar.set_duration(duration)
             self.trim_bar.set_position(current)
+            self.scene_lane.set_position(current)
             # Kareler yalnızca video dururken yenilenir (oynarken çok ağır)
             try:
                 paused = bool(self.player.pause)
@@ -3738,6 +3995,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         self.seek_slider.setVisible(not checked)
         self.trim_controls_row.setVisible(checked)
         self.filmstrip_row.setVisible(checked)
+        self.scene_row.setVisible(checked and self.scene_lane.count() > 0)
         if checked:
             self._film_step_idx = 0  # her açılışta 1 kare
             try:
@@ -3805,17 +4063,107 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
 
     def _on_cut_delete(self):
         current = self._current_time()
-        self.trim_bar.delete_at(current if current is not None else -1.0)
+        t = current if current is not None else -1.0
+        bar, lane = self.trim_bar, self.scene_lane
+        i = lane.scene_at(t)
+        in_manual = any(a <= t <= b for a, b in bar.segments)
+        if bar.mark is None and not in_manual and i in lane.selected:
+            lane.selected.discard(i)
+            lane.update()
+            self._on_scene_selection()
+            return
+        bar.delete_at(t)
         self._update_cut_info()
 
+    def _cut_segments(self):
+        """Makasla seçilenler + seçili sahneler, videodaki sırayla."""
+        return _merge_segments(self.trim_bar.segments + self.trim_bar.scenes)
+
+    # ---- sahne analizi
+    def _on_scene_analyze(self):
+        if not self.current_path or getattr(self, "_scene_worker", None):
+            return
+        duration = self.trim_bar._duration
+        if not duration or not check_ffmpeg():
+            self.lbl_cut_info.setText("Video ya da ffmpeg hazır değil")
+            return
+        try:
+            self.player.pause = True
+        except Exception:
+            pass
+        video_map = self._get_export_stream_maps()[1]
+        worker = SceneWorker(self.current_path, video_map, self.spin_scene.value())
+        dialog = QProgressDialog("Sahneler analiz ediliyor...", "İptal", 0, 100, self)
+        dialog.setWindowTitle("Sahne analizi")
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        worker.progress.connect(
+            lambda t: dialog.setValue(max(0, min(99, int(t / duration * 100)))))
+        worker.done.connect(lambda times: self._scenes_ready(worker, times, duration))
+        worker.failed.connect(lambda msg: QMessageBox.critical(
+            self, "Hata", f"Sahne analizi başarısız oldu:\n\n{msg}"))
+        worker.finished.connect(lambda: self._scene_finished(worker, dialog))
+        dialog.canceled.connect(worker.cancel)
+        self._scene_worker = worker
+        dialog.setValue(0)
+        dialog.show()
+        worker.start()
+
+    def _scenes_ready(self, worker, times, duration):
+        if worker.cancelled or worker.path != self.current_path:
+            return
+        self.scene_row.setVisible(self.chk_trim.isChecked())
+        self.scene_row.layout().activate()
+        self.scene_lane.set_scenes(times, duration)
+        self.scene_lane.set_position(self._current_time())
+        self._on_scene_selection()
+
+    def _scene_finished(self, worker, dialog):
+        if getattr(self, "_scene_worker", None) is worker:
+            self._scene_worker = None
+        dialog.blockSignals(True)
+        dialog.close()
+        dialog.deleteLater()
+
+    def _reset_scenes(self):
+        worker = getattr(self, "_scene_worker", None)
+        if worker:
+            worker.cancel()
+            worker.wait(3000)
+            self._scene_worker = None
+        self.scene_lane.reset()
+        self.scene_row.hide()
+
+    def _on_scene_selection(self):
+        self.trim_bar.scenes = self.scene_lane.selected_segments()
+        self.trim_bar.update()
+        self._update_cut_info()
+
+    def _scene_jump(self, t):
+        try:
+            self.player.pause = True
+        except Exception:
+            pass
+        self.seek_exact(t, "absolute")
+
+    def _scene_dragging(self, t):
+        now = time.monotonic()
+        if now - getattr(self, "_last_live_seek", 0.0) >= 0.1:
+            self._last_live_seek = now
+            self._scene_jump(t)
+
     def _update_cut_info(self):
-        segments = self.trim_bar.segments
+        segments = self._cut_segments()
         total = sum(b - a for a, b in segments)
         parts = []
         if segments:
             parts.append(f"{len(segments)} parça, toplam {fmt_time_hms(total)}")
         if self.trim_bar.mark is not None:
             parts.append(f"İşaret: {fmt_time_hms(self.trim_bar.mark)}")
+        if not parts and self.scene_lane.count():
+            parts.append(f"{self.scene_lane.count()} sahne bulundu")
         self.lbl_cut_info.setText("  |  ".join(parts) or "Parça seçilmedi")
 
     # ------------------------------------------------------------------ #
@@ -3907,6 +4255,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
         if not self._ls_confirm_close():      # kayıt sürüyorsa kapatmaya izin verme
             event.ignore()
             return
+        self._reset_scenes()
         self._cmp_shutdown()
         if self._audio_sync_win is not None:
             self._audio_sync_win.shutdown()
@@ -4197,7 +4546,7 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
 
         do_rotate = self.chk_rotate.isChecked()
         do_crop = self.chk_crop.isChecked() and self.crop_overlay.crop_ratio() is not None
-        segments = self.trim_bar.sorted_segments() if self.chk_trim.isChecked() else []
+        segments = self._cut_segments() if self.chk_trim.isChecked() else []
         do_trim = bool(segments)
 
         if not do_rotate and not do_crop and not do_trim:
@@ -4346,7 +4695,8 @@ class VideoStudioPlayer(LiveStreamMixin, CompareModeMixin, QMainWindow):
             # bunu ortadan kaldırır.
             # Her parça, aynı dosyanın ayrı bir girdisi olarak açılır
             for start, end in segments:
-                cmd += ["-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
+                # 2 ms pay: yuvarlama yüzünden sahnenin ilk karesi düşmesin
+                cmd += ["-ss", f"{max(0.0, start - 0.002):.3f}", "-t", f"{end - start:.3f}",
                         "-i", self.current_path]
         else:
             cmd += ["-i", self.current_path]

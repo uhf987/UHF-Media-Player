@@ -610,6 +610,7 @@ class LiveStreamMixin(LinkDownloadMixin):
         self.chk_trim.setChecked(False)
         self.trim_bar.hide()
         self.trim_bar.reset()
+        self._reset_scenes()
         self.btn_mono_l.setChecked(False)
         self.btn_mono_r.setChecked(False)
         self._apply_audio_pan(None)
