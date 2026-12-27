@@ -1228,6 +1228,13 @@ def cuda_available():
         return False
 
 
+def whisper_devices():
+    """Sırayla denenecek (aygıt, hesap türü) listesi. Eski kartlar (GTX 10xx ve öncesi)
+    float16 desteklemez; işlemciye düşmeden önce ekran kartında int8 denenir."""
+    gpu = [("cuda", "float16"), ("cuda", "int8")] if cuda_available() else []
+    return gpu + [("cpu", "int8")]
+
+
 # ===================================================== karışık dilli videolar (parça bazlı dil tespiti)
 def plan_chunks(speech, total, max_len=20.0, gap=0.4, pad=0.2):
     """VAD konuşma aralıkları [(bas, bit), ...] (sn) -> dil tespiti/tanıma için parçalar.
@@ -1524,7 +1531,7 @@ class TranscribeWorker(QThread):
                     last_err = e
             else:
                 # Tanıma (CUDA yoksa/başarısızsa işlemciye düşer)
-                devices = ([("cuda", "float16")] if cuda_available() else []) + [("cpu", "int8")]
+                devices = whisper_devices()
                 for dev, ctype in devices:
                     try:
                         segs, lang = self._transcribe(WhisperModel, wav, dev, ctype)
@@ -1533,8 +1540,8 @@ class TranscribeWorker(QThread):
                         raise
                     except Exception as e:
                         last_err = e
-                        if dev == "cuda":
-                            self.progress.emit(-1, "GPU kullanılamadı, işlemci ile devam ediliyor…")
+                        if (dev, ctype) == ("cuda", "int8"):
+                            self.progress.emit(-1, f"GPU kullanılamadı ({e}), işlemci ile devam ediliyor…")
             if segs is None:
                 self.failed.emit(f"Ses tanıma başarısız: {last_err}")
                 return
@@ -1814,7 +1821,7 @@ class ForcedWorker(TranscribeWorker):
                 return
             from faster_whisper import WhisperModel
             self._cache = self._cache_load()
-            devices = ([("cuda", "float16")] if cuda_available() else []) + [("cpu", "int8")]
+            devices = whisper_devices()
             result, last_err = None, None
             for dev, ctype in devices:
                 try:
@@ -1824,8 +1831,8 @@ class ForcedWorker(TranscribeWorker):
                     raise
                 except Exception as e:
                     last_err = e
-                    if dev == "cuda":
-                        self.progress.emit(-1, "GPU kullanılamadı, işlemci ile devam ediliyor…")
+                    if (dev, ctype) == ("cuda", "int8"):
+                        self.progress.emit(-1, f"GPU kullanılamadı ({e}), işlemci ile devam ediliyor…")
             if result is None:
                 self.failed.emit(f"Dil tespiti başarısız: {last_err}")
                 return
