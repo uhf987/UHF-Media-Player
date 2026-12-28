@@ -473,6 +473,94 @@ def words_to_cues(words):
 
 
 # ============================================================== 2-3) altyazıyla hizalama
+def text_ratio(asr, ref, thr=0.4, tol=0.5, reach=300.0):
+    """Hız oranını yazı eşleşmelerinden seçer. Kesilmiş/uzatılmış sürümlerde kayma basamak basamak
+    büyür; tüm filme tek doğru uydurmak bu basamakları hız farkı sanır. Burada her aday oran için
+    yalnızca birbirine yakın (reach sn) satır çiftlerinin aynı kaymayı söyleyip söylemediği sayılır.
+    -> oran | None (yazı benzerliği yetersiz: ör. döküm ve altyazı farklı dilde)"""
+    rw = [_words(c["text"]) for c in ref]
+    pairs = []
+    for i, c in enumerate(asr):
+        mine = _words(c["text"])
+        if len(mine) < 2:
+            continue
+        for w, r in zip(rw, ref):
+            if w and len(mine & w) / len(mine | w) >= thr:
+                pairs.append((i, c["start"], r["start"]))
+    if len(pairs) < 20:
+        return None
+    line, x, y = (np.array(v) for v in zip(*pairs))
+    near = (np.abs(x[:, None] - x[None, :]) <= reach) & (line[:, None] != line[None, :])
+
+    def score(r):
+        d = y - r * x
+        err = np.abs(d[:, None] - d[None, :])
+        return float((near * np.clip(1.0 - err / tol, 0, None)).sum())
+
+    cand = sorted(set(float(r) for r in S.COMMON_RATIOS) | {1.0})
+    scores = {r: score(r) for r in cand}
+    best = max(cand, key=scores.get)
+    if scores[best] < 40:
+        return None
+    if scores[1.0] >= 0.95 * scores[best]:       # belirsizse hıza dokunma
+        return 1.0
+    return best
+
+
+def scan_slope(hits, win=20.0):
+    """Ses taramasında aynı parçadaki pencerelerin kayması zamanla düzenli artıyorsa hız oranı yanlıştır.
+    -> saniye başına kayma artışı (kanıt yetersizse 0)"""
+    slopes = [(c - b) / (v - u) for i, (u, b) in enumerate(hits) for v, c in hits[i + 1:]
+              if win <= v - u <= 120 and abs(c - b) < 0.6]
+    if len(slopes) < 15:
+        return 0.0
+    m = float(np.median(slopes))
+    return m if abs(m) > 0.0004 else 0.0
+
+
+def edge_parts(parts, asr, ref, a, fd, fo):
+    """İlk parçadan önceki ve son parçadan sonraki kısa bölümler (ör. açılış jeneriğinden önceki giriş)
+    ses taramasında yeterli pencere vermez. Orada art arda en az 3 dublaj satırı altyazıda aynı
+    kaymayla bulunuyorsa ayrı parça yapılır; ortak ses varsa kayma onunla inceltilir."""
+    if not parts or not ref or not asr:
+        return parts
+    rs = [c["start"] for c in ref]
+    rw = [_words(c["text"]) for c in ref]
+    parts = sorted(parts, key=lambda p: p["u0"])
+    for head in (True, False):
+        edge = parts[0] if head else parts[-1]
+        lines = [c for c in asr if len(_words(c["text"])) >= 2]
+        if not head:
+            lines.reverse()
+        run = []                                          # [(u_bas, u_bit, kayma)]
+        for c in lines:
+            u = a * c["start"]
+            if (u >= edge["u0"] + 20) if head else (u <= edge["u1"] - 20):
+                break
+            mine = _words(c["text"])
+            fits = [r - u for r, w in zip(rs, rw) if w and len(mine & w) / len(mine | w) >= 0.4
+                    and (-30 <= r - u <= edge["b"] - 3 if head else r - u >= edge["b"] + 3)]
+            if not fits:
+                continue
+            want = float(np.median([x[2] for x in run])) if run else min(fits, key=abs if head else None)
+            d = min(fits, key=lambda f: abs(f - want))
+            if run and abs(d - want) > 1.5:
+                if len(run) >= 3:
+                    break
+                run = []
+            run.append((u, a * c["end"], d))
+        if len(run) < 3:
+            continue
+        u0, u1 = min(x[0] for x in run), max(x[1] for x in run)
+        b, audio = float(np.median([x[2] for x in run])), False
+        r = match_window(fd, fo, int(max(0.0, u0 - 2) * FPS_F), min(len(fd), int((u1 + 1) * FPS_F)), b, 2.0)
+        if r and r[1]:
+            b, audio = r[0], True
+        new = {"b": b, "u0": u0, "u1": u1, "n": len(run), "audio": audio}
+        parts.insert(0 if head else len(parts), new)
+    return parts
+
+
 def fit_segments(asr, ref):
     """-> (a, [parça]) ; parça: {'b', 'u0', 'u1', 'n'} ; u = a * ses_zamanı, video = u + b"""
     _, rep = S.sync_cues(asr, ref, fill_missing=False)
@@ -516,6 +604,9 @@ def fit_segments(asr, ref):
     near = min(S.COMMON_RATIOS, key=lambda r: abs(r - a))
     if abs(near - a) < 0.0005:
         a = float(near)
+    by_text = text_ratio(asr, ref)
+    if by_text is not None:
+        a = by_text
 
     def offset(g):
         return float(np.median(g[:, 1] - a * g[:, 0]))
@@ -531,6 +622,14 @@ def fit_segments(asr, ref):
         b = offset(g)
         core = _dense_core(asr, g, a, b)
         parts.append({"b": b, "u0": a * float(core[:, 0].min()), "u1": a * float(core[:, 2].max()), "n": len(g)})
+    if by_text is not None:
+        # tek doğru uydurması kesimli sürümde bütün filmi tek parça sayabilir: parçaları yazıdan kur
+        end = a * max(c["end"] for c in asr)
+        lo = min(p["b"] for p in parts) - 150
+        hi = max(p["b"] for p in parts) + 150
+        anchors = text_anchors(asr, ref, a, 0.0, end, lo, hi)
+        if len(anchors) >= 2 and sum(x[3] for x in anchors) >= 30:
+            parts = [{"b": b, "u0": u0, "u1": u1, "n": n} for b, u0, u1, n in anchors]
     return a, parts, rep
 
 
@@ -1240,7 +1339,7 @@ def audit(pieces, parts, asr, ref, a, tol=0.4):
     return out, (ok / tot if tot else None)
 
 
-VERSION = "audio_sync 2026-12-06 i"
+VERSION = "audio_sync 2026-12-28 a"
 
 
 def hms(t):
@@ -1270,27 +1369,42 @@ def sync_audio(video, srt, audio, out=None, model=None, language=None, video_tra
         say("Döküm altyazıyla eşleştiriliyor…")
         a, parts, rep = fit_segments(asr, ref)
         say(f"Hız oranı {a:.5f}, {len(parts)} parça. Ses dosyaları açılıyor…")
-        speed = None
-        if abs(a - 1.0) > 0.0002:
-            speed = (f"atempo={1 / a:.8f}" if keep_pitch else
-                     f"asetrate={SR / a:.4f},aresample={SR}")
-            speed = f"aresample={SR}," + speed
-        dub = decode(audio, audio_track, os.path.join(tmp, "dub.raw"), SR, ch, speed)
         orig = decode(video, video_track, os.path.join(tmp, "orig.raw"), SR, ch)
-        low_d = decode(audio, audio_track, os.path.join(tmp, "dub8.raw"), ASR, 1, speed)[:, 0]
         low_o = decode(video, video_track, os.path.join(tmp, "orig8.raw"), ASR, 1)[:, 0]
-        check(stop)
-        say("Ortak müzik ve efektler karşılaştırılıyor…")
-        fd, fo = features(low_d), features(low_o)
-        refine(parts, fd, fo)
-        dub_len = len(dub) / SR
-        top = max([video_len - dub_len] + [p["b"] for p in parts if p["audio"]]) + 120
-        bottom = min([0.0] + [p["b"] for p in parts if p["audio"]]) - 120
-        hits = scan(fd, fo, bottom, top, say, stop)
+        fo = features(low_o)
+        for attempt in range(2):
+            speed = None
+            if abs(a - 1.0) > 0.0002:
+                speed = (f"atempo={1 / a:.8f}" if keep_pitch else
+                         f"asetrate={SR / a:.4f},aresample={SR}")
+                speed = f"aresample={SR}," + speed
+            dub = decode(audio, audio_track, os.path.join(tmp, f"dub{attempt}.raw"), SR, ch, speed)
+            low_d = decode(audio, audio_track, os.path.join(tmp, f"dub8_{attempt}.raw"), ASR, 1, speed)[:, 0]
+            check(stop)
+            say("Ortak müzik ve efektler karşılaştırılıyor…")
+            fd = features(low_d)
+            refine(parts, fd, fo)
+            dub_len = len(dub) / SR
+            top = max([video_len - dub_len] + [p["b"] for p in parts if p["audio"]]) + 120
+            bottom = min([0.0] + [p["b"] for p in parts if p["audio"]]) - 120
+            hits = scan(fd, fo, bottom, top, say, stop)
+            slope = scan_slope(hits)
+            if not slope or attempt:
+                break
+            new = a * (1.0 + slope)
+            near = min(set(S.COMMON_RATIOS) | {1.0}, key=lambda r: abs(r - new))
+            new = float(near) if abs(near - new) < 0.0006 else new
+            say(f"Ses taraması hız oranını düzeltti: {a:.5f} -> {new:.5f}. Yeniden taranıyor…")
+            for p in parts:                                   # parça uçları yeni ölçeğe taşınır
+                mid = (p["u0"] + p["u1"]) / 2
+                p["b"] += mid * (1 - new / a)
+                p["u0"], p["u1"] = p["u0"] * new / a, p["u1"] * new / a
+            a = new
         with open(out + ".tarama.txt", "w", encoding="utf-8") as f:       # sorun incelemek için
             f.writelines(f"{u:.0f}\t{b:+.2f}\n" for u, b in hits)
         found = absorb_islands(text_fill(rescue(parts_from_scan(hits), hits, asr, ref, a), asr, ref, a), fd, fo)
         parts, by_sound = combine(parts, found, dub_len)
+        parts = edge_parts(parts, asr, ref, a, fd, fo)
         say(f"Ses taraması {len(found)} parça buldu; " +
             ("bu sonuç esas alındı." if by_sound else "yetersiz olduğu için altyazı eşleşmesi esas alındı."))
         m = len(low_d) // HOP
