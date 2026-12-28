@@ -1237,6 +1237,180 @@ def plan(parts, fd, fo, loud, dub_len, video_len, asr, ref, a):
     return pieces
 
 
+# ============================================================== kesim denetimi
+STEP = 10                    # karar adımı: 10 kare = 0.1 sn
+
+
+def line_matches(asr, ref, a, reach=300.0, thr=0.5):
+    """Her dublaj satırı için yazısı benzeyen altyazıların kaymaları -> [[(benzerlik, kayma)]]"""
+    rw = [_words(c["text"]) for c in ref]
+    rs = np.array([c["start"] for c in ref])
+    out = []
+    for c in asr:
+        mine, found = _words(c["text"]), []
+        if len(mine) >= 2:
+            u = a * c["start"]
+            for i in np.flatnonzero(np.abs(rs - u) <= reach):
+                if rw[i]:
+                    sim = len(mine & rw[i]) / len(mine | rw[i])
+                    if sim >= thr:
+                        found.append((sim, float(rs[i] - u)))
+        out.append(found)
+    return out
+
+
+def candidate_shifts(parts, asr, ref, a):
+    """Denenecek kaymalar: ses taramasının/yazının bulduğu parçalar ve yakın satırların (60 sn)
+    en az ikisinin birlikte gösterdiği, henüz listede olmayan ara kaymalar (kısa sahneler)."""
+    cand = []
+    for p in sorted(parts, key=lambda p: (not p.get("audio"), -p.get("n", 0))):
+        if all(abs(p["b"] - b) > 0.3 for b in cand):
+            cand.append(float(p["b"]))
+    if not cand:
+        return cand
+    lo, hi = min(cand) - 30, max(cand) + 30
+    pts = [(a * c["start"], d, i) for i, (c, m) in enumerate(zip(asr, line_matches(asr, ref, a))) for _, d in m
+           if lo <= d <= hi]
+    for u, d, i in pts:
+        near = [y for x, y, j in pts if j != i and abs(x - u) <= 60 and abs(y - d) <= 0.7]
+        if near:
+            b = float(np.median(near + [d]))
+            if all(abs(b - c) > 1.0 for c in cand):
+                cand.append(b)
+    return sorted(cand)
+
+
+def evidence(cand, parts, fd, fo, asr, ref, a, n):
+    """Her 0.1 sn'lik dublaj adımı için her kaymanın puanı. Birim: kabaca '1 sn net ses uyumu'."""
+    sims = np.stack([_similarity(fd, fo, 0, n * STEP, b) for b in cand])
+    good, bad = [], []
+    for p in parts:                                        # doğru / yanlış kaymada tipik benzerlik
+        for u in p.get("hits", []):
+            i0, i1 = int(u * FPS_F), min(n * STEP, int((u + 20) * FPS_F))
+            k = int(np.argmin([abs(p["b"] - b) for b in cand]))
+            if i1 > i0:
+                good.append(sims[k, i0:i1].mean())
+                bad.append(np.median(sims[:, i0:i1].mean(axis=1)))
+    floor = float(np.median(bad)) if bad else 0.0
+    scale = max(0.03, float(np.median(good)) - floor) if good else 0.3
+    e = (sims.reshape(len(cand), n, STEP).mean(axis=2) - floor) / scale
+    e = np.clip(e, -1.0, 2.0).astype(np.float64) * (STEP / FPS_F)
+
+    rs = np.array([c["start"] for c in ref])
+    rw = [_words(c["text"]) for c in ref]
+    for c in asr:
+        mine = _words(c["text"])
+        i0 = max(0, int(a * c["start"] * FPS_F / STEP))
+        i1 = min(n, max(i0 + 1, int(a * c["end"] * FPS_F / STEP)))
+        if i1 <= i0:
+            continue
+        score = np.zeros(len(cand))
+        for k, b in enumerate(cand):
+            v = a * c["start"] + b
+            for i in np.flatnonzero(np.abs(rs - v) <= 3.0):
+                err = abs(rs[i] - v)
+                sim = len(mine & rw[i]) / len(mine | rw[i]) if mine and rw[i] else 0.0
+                score[k] = max(score[k], 6.0 * sim * np.exp(-(err / 1.5) ** 2) + np.exp(-(err / 0.35) ** 2))
+        e[:, i0:i1] += ((score - score.mean()) / (i1 - i0))[:, None]
+    return e.T                                             # (adım, kayma)
+
+
+def switch_cost(asr, a, loud, n):
+    """Kesimin o adımda yapılmasının bedeli: sessizlikte ucuz, konuşmanın ortasında pahalı."""
+    level = loud[: n * STEP].reshape(n, STEP).mean(axis=1)
+    rank = np.argsort(np.argsort(level)) / max(1, n - 1)
+    cost = 6.0 + 1.5 * rank
+    for c in asr:
+        i0, i1 = int(a * c["start"] * FPS_F / STEP), int(a * c["end"] * FPS_F / STEP)
+        cost[max(0, i0 + 2): max(0, i1 - 2)] += 8.0
+    return cost
+
+
+def plan_checked(parts, fd, fo, loud, dub_len, video_len, asr, ref, a):
+    """Dublajı baştan sona 0.1 sn adımlarla yürüyüp her adımda hangi kaymanın geçerli olduğuna bütün
+    kanıtlarla birlikte karar verir (dinamik programlama). -> (parçalar, kesimler) | None
+    kesim: {'u', 'from', 'to', 'lo', 'hi'} ; lo..hi = neredeyse aynı derecede olası kesim aralığı"""
+    cand = candidate_shifts(parts, asr, ref, a)
+    n = int(min(dub_len * FPS_F, len(fd), len(loud)) // STEP)
+    if len(cand) < 2 or n < 10:
+        return None
+    K = len(cand)
+    e = evidence(cand, parts, fd, fo, asr, ref, a, n)
+    cost = switch_cost(asr, a, loud, n)
+    b = np.array(cand)
+    drop = np.maximum(b[:, None] - b[None, :], 0.0)        # [eski, yeni]: dublajda fazlalık (seyrek)
+    extra = np.where(drop > 0, 8.0 + 0.2 * drop, 0.0)
+    extra[np.arange(K), np.arange(K)] = np.inf
+    F = np.zeros((n, K))
+    back = np.tile(np.arange(K), (n, 1))
+    F[0] = e[0]
+    for t in range(1, n):
+        move = F[t - 1][:, None] - cost[t] - extra
+        j = np.argmax(move, axis=0)
+        best = move[j, np.arange(K)]
+        sw = best > F[t - 1]
+        F[t] = np.where(sw, best, F[t - 1]) + e[t]
+        back[t][sw] = j[sw]
+    B = np.zeros((n, K))                                   # t'den sona en iyi puan (e[t] dahil)
+    B[-1] = e[-1]
+    for t in range(n - 2, -1, -1):
+        move = B[t + 1][None, :] - cost[t + 1] - extra
+        B[t] = e[t] + np.maximum(B[t + 1], move.max(axis=1))
+    path = np.zeros(n, int)
+    path[-1] = int(np.argmax(F[-1]))
+    for t in range(n - 1, 0, -1):
+        path[t - 1] = back[t, path[t]]
+
+    edges = [0] + list(np.flatnonzero(np.diff(path)) + 1) + [n]
+    pieces, cuts, pos = [], [], 0.0
+    for m, (t0, t1) in enumerate(zip(edges, edges[1:])):
+        k = path[t0]
+        u0 = t0 * STEP / FPS_F
+        u1 = dub_len if t1 == n else t1 * STEP / FPS_F
+        v0, v1 = max(u0 + b[k], pos, 0.0), min(u1 + b[k], video_len)
+        if v1 - v0 > 0.1:
+            pieces.append((float(v0), float(v1), float(v0 - b[k])))
+            pos = v1
+        if m:
+            j = path[t0 - 1]
+            lim0, lim1 = max(1, edges[m - 1]), min(n, t1)
+            total = F[lim0 - 1:lim1 - 1, j] - cost[lim0:lim1] - extra[j, k] + B[lim0:lim1, k]
+            near = total >= total[t0 - lim0] - 1.5
+            i0 = i1 = t0 - lim0
+            while i0 > 0 and near[i0 - 1]:
+                i0 -= 1
+            while i1 < len(near) - 1 and near[i1 + 1]:
+                i1 += 1
+            cuts.append({"u": u0, "from": float(b[j]), "to": float(b[k]),
+                         "lo": (lim0 + i0) * STEP / FPS_F, "hi": (lim0 + i1) * STEP / FPS_F})
+    return pieces, cuts
+
+
+def review(pieces, cuts, asr, ref, a):
+    """Kararları tek tek yazar: her kesim, belirsizliği ve yerleşime uymayan konuşma satırları."""
+    out = ["", "Kesimler (dublaj anı; video = dublaj + kayma):"]
+    for c in cuts:
+        line = f"  {hms(c['u'])}: kayma {c['from']:+.1f} -> {c['to']:+.1f} sn (video {hms(c['u'] + c['to'])})"
+        if c["hi"] - c["lo"] > 4:
+            line += f"  BELİRSİZ: kesim {hms(c['lo'])} - {hms(c['hi'])} arasında herhangi bir yerde olabilir"
+        out.append(line)
+    bad = []
+    for c, m in zip(asr, line_matches(asr, ref, a, thr=0.6)):
+        u = a * c["start"]
+        piece = next((p for p in pieces if p[2] <= u < p[2] + p[1] - p[0]), None)
+        if not piece or not m:
+            continue
+        have = piece[0] - piece[2]
+        near = [d for _, d in m if abs(d - have) <= 30]
+        if near and min(abs(d - have) for d in near) > 2:
+            d = min(near, key=lambda d: abs(d - have))
+            bad.append(f"  video {hms(u + have)}: \"{c['text'][:50]}\" altyazıda {d - have:+.1f} sn ötede")
+    if bad:
+        out.append("Kulakla kontrol edin (satır yerleşimle çelişiyor):")
+        out += bad
+    return out
+
+
 # ============================================================== 5) montaj
 def render(pieces, dub, orig, video_len, out_path, tmp, fill):
     ch = dub.shape[1]
@@ -1339,7 +1513,7 @@ def audit(pieces, parts, asr, ref, a, tol=0.4):
     return out, (ok / tot if tot else None)
 
 
-VERSION = "audio_sync 2026-12-28 a"
+VERSION = "audio_sync 2026-12-28 b"
 
 
 def hms(t):
@@ -1410,7 +1584,11 @@ def sync_audio(video, srt, audio, out=None, model=None, language=None, video_tra
         m = len(low_d) // HOP
         loud = np.sqrt((low_d[:m * HOP].reshape(m, HOP).astype(np.float32) ** 2).mean(1))
         loud = np.convolve(loud, np.ones(15) / 15, mode="same")
-        pieces = plan(parts, fd, fo, loud, len(dub) / SR, video_len, asr, ref, a)
+        checked = plan_checked(parts, fd, fo, loud, len(dub) / SR, video_len, asr, ref, a)
+        if checked:
+            pieces, cuts = checked
+        else:
+            pieces, cuts = plan(parts, fd, fo, loud, len(dub) / SR, video_len, asr, ref, a), []
         check(stop)
         say("Parçalar yerine oturtuluyor ve ses yazılıyor…")
         gaps = render(pieces, dub, orig, video_len, out, tmp, fill)
@@ -1442,6 +1620,8 @@ def sync_audio(video, srt, audio, out=None, model=None, language=None, video_tra
     for g0, g1 in gaps:
         lines.append(f"Boşluk: {hms(g0)} - {hms(g1)} ({g1 - g0:.1f} sn) "
                      + ("orijinal sesle dolduruldu" if fill else "sessiz"))
+    if cuts:
+        lines.extend(review(pieces, cuts, asr, ref, a))
     text = "\n".join(lines)
     with open(out + ".rapor.txt", "w", encoding="utf-8") as f:
         f.write(text + "\n")
