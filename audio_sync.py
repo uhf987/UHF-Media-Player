@@ -1280,7 +1280,53 @@ def candidate_shifts(parts, asr, ref, a):
     return sorted(cand)
 
 
-def evidence(cand, parts, fd, fo, asr, ref, a, n):
+def step_mask(cues, scale, n):
+    """0.1 sn'lik adımlarda konuşma var mı."""
+    return speech_mask(cues, scale, n * STEP).reshape(n, STEP).mean(axis=1) >= 0.5
+
+
+def shifted(mask, b, n):
+    """Dublaj adımı t için videoda t + b anındaki değer (video dışı: False)."""
+    j = np.arange(n) + int(round(b * FPS_F / STEP))
+    out = np.zeros(n, bool)
+    ok = (j >= 0) & (j < len(mask))
+    out[ok] = mask[j[ok]]
+    return out
+
+
+def speech_shifts(cand, asr, voice, a, n, win=12.0, step=3.0):
+    """Orijinal sesin dökümü varken: dublajın kısa pencerelerinde konuşma/sessizlik deseni videoda
+    hangi kaymayla örtüşüyor? Listede olmayan, art arda iki pencerenin doğruladığı kaymalar
+    (ses taramasının göremediği kısa sahneler) eklenir."""
+    dub = step_mask(asr, a, n)
+    sps = FPS_F / STEP
+    video = step_mask(voice, 1.0, int((max(c["end"] for c in voice) + 1) * sps))
+    lo, hi = int((min(cand) - 8) * sps), int((max(cand) + 8) * sps)
+    L, new, prev = int(win * sps), [], None
+    for i0 in range(0, n - L, int(step * sps)):
+        x = dub[i0:i0 + L].astype(float)
+        if not 0.25 <= x.mean() <= 0.8:
+            prev = None
+            continue
+        pad = np.zeros(L + hi - lo)
+        j0, j1 = max(0, i0 + lo), min(len(video), i0 + hi + L)
+        if j1 > j0:
+            pad[j0 - i0 - lo: j1 - i0 - lo] = video[j0:j1]
+        views = np.lib.stride_tricks.sliding_window_view(pad, L)
+        agree = 1.0 - np.abs(views - x).mean(axis=1)
+        k = int(np.argmax(agree))
+        far = np.abs(np.arange(len(agree)) - k) > 10
+        if agree[k] < 0.82 or (far.any() and agree[far].max() > agree[k] - 0.05):
+            prev = None
+            continue
+        b = (lo + k) / sps
+        if prev is not None and abs(b - prev) <= 0.4 and all(abs(b - c) > 1.0 for c in cand + new):
+            new.append(float((b + prev) / 2))
+        prev = b
+    return sorted(cand + new)
+
+
+def evidence(cand, parts, fd, fo, asr, ref, a, n, voice=None):
     """Her 0.1 sn'lik dublaj adımı için her kaymanın puanı. Birim: kabaca '1 sn net ses uyumu'."""
     sims = np.stack([_similarity(fd, fo, 0, n * STEP, b) for b in cand])
     good, bad = [], []
@@ -1295,6 +1341,8 @@ def evidence(cand, parts, fd, fo, asr, ref, a, n):
     scale = max(0.03, float(np.median(good)) - floor) if good else 0.3
     e = (sims.reshape(len(cand), n, STEP).mean(axis=2) - floor) / scale
     e = np.clip(e, -1.0, 2.0).astype(np.float64) * (STEP / FPS_F)
+    # konuşma sırasında dublajla orijinal ses ortak değildir: oradaki ses benzerliği yanıltabilir
+    e[:, step_mask(asr, a, n)] *= 0.35
 
     rs = np.array([c["start"] for c in ref])
     rw = [_words(c["text"]) for c in ref]
@@ -1310,8 +1358,18 @@ def evidence(cand, parts, fd, fo, asr, ref, a, n):
             for i in np.flatnonzero(np.abs(rs - v) <= 3.0):
                 err = abs(rs[i] - v)
                 sim = len(mine & rw[i]) / len(mine | rw[i]) if mine and rw[i] else 0.0
-                score[k] = max(score[k], 6.0 * sim * np.exp(-(err / 1.5) ** 2) + np.exp(-(err / 0.35) ** 2))
+                score[k] = max(score[k], 10.0 * sim * np.exp(-(err / 1.5) ** 2) + 2.0 * np.exp(-(err / 0.5) ** 2))
         e[:, i0:i1] += ((score - score.mean()) / (i1 - i0))[:, None]
+
+    # konuşma zamanı: dublajda konuşulurken videoda da konuşulmalı. Orijinal sesin dökümü varsa
+    # odur (saniyesi saniyesine); yoksa altyazı satırları (daha kaba, daha düşük ağırlık)
+    weight = 1.5 if voice else 0.9
+    dub = step_mask(asr, a, n)
+    top = max(c["end"] for c in (voice or ref)) + 1
+    video = step_mask(voice or ref, 1.0, int(top * FPS_F / STEP))
+    talk = np.stack([shifted(video, b, n) for b in cand])
+    term = np.where(dub, np.where(talk, 1.0, -1.0), np.where(talk, -0.25, 0.1))
+    e += weight * (STEP / FPS_F) * (term - term.mean(axis=0))
     return e.T                                             # (adım, kayma)
 
 
@@ -1326,7 +1384,7 @@ def switch_cost(asr, a, loud, n):
     return cost
 
 
-def plan_checked(parts, fd, fo, loud, dub_len, video_len, asr, ref, a):
+def plan_checked(parts, fd, fo, loud, dub_len, video_len, asr, ref, a, voice=None):
     """Dublajı baştan sona 0.1 sn adımlarla yürüyüp her adımda hangi kaymanın geçerli olduğuna bütün
     kanıtlarla birlikte karar verir (dinamik programlama). -> (parçalar, kesimler) | None
     kesim: {'u', 'from', 'to', 'lo', 'hi'} ; lo..hi = neredeyse aynı derecede olası kesim aralığı"""
@@ -1334,8 +1392,10 @@ def plan_checked(parts, fd, fo, loud, dub_len, video_len, asr, ref, a):
     n = int(min(dub_len * FPS_F, len(fd), len(loud)) // STEP)
     if len(cand) < 2 or n < 10:
         return None
+    if voice:
+        cand = speech_shifts(cand, asr, voice, a, n)
     K = len(cand)
-    e = evidence(cand, parts, fd, fo, asr, ref, a, n)
+    e = evidence(cand, parts, fd, fo, asr, ref, a, n, voice)
     cost = switch_cost(asr, a, loud, n)
     b = np.array(cand)
     drop = np.maximum(b[:, None] - b[None, :], 0.0)        # [eski, yeni]: dublajda fazlalık (seyrek)
@@ -1386,7 +1446,7 @@ def plan_checked(parts, fd, fo, loud, dub_len, video_len, asr, ref, a):
     return pieces, cuts
 
 
-def review(pieces, cuts, asr, ref, a):
+def review(pieces, cuts, asr, ref, a, voice=None):
     """Kararları tek tek yazar: her kesim, belirsizliği ve yerleşime uymayan konuşma satırları."""
     out = ["", "Kesimler (dublaj anı; video = dublaj + kayma):"]
     for c in cuts:
@@ -1408,6 +1468,23 @@ def review(pieces, cuts, asr, ref, a):
     if bad:
         out.append("Kulakla kontrol edin (satır yerleşimle çelişiyor):")
         out += bad
+    # bağımsız denetim: yerleşen dublaj konuşması videodaki konuşmanın üstüne düşüyor mu
+    speech = voice or ref
+    vs = np.array([c["start"] for c in speech]); ve = np.array([c["end"] for c in speech])
+    lonely = []
+    for c in asr:
+        u0, u1 = a * c["start"], a * c["end"]
+        piece = next((p for p in pieces if p[2] <= u0 < p[2] + p[1] - p[0]), None)
+        if not piece or u1 - u0 < 0.8:
+            continue
+        b = piece[0] - piece[2]
+        over = np.clip(np.minimum(ve, u1 + b) - np.maximum(vs, u0 + b), 0, None).sum()
+        if over < 0.35 * (u1 - u0):
+            lonely.append(f"  video {hms(u0 + b)}: \"{c['text'][:50]}\"")
+    if lonely:
+        out.append("Şüpheli (dublaj konuşuyor ama " + ("orijinal seste" if voice else "altyazıda")
+                   + " o anda konuşma yok):")
+        out += lonely
     return out
 
 
@@ -1513,7 +1590,7 @@ def audit(pieces, parts, asr, ref, a, tol=0.4):
     return out, (ok / tot if tot else None)
 
 
-VERSION = "audio_sync 2026-12-28 b"
+VERSION = "audio_sync 2026-12-29 a"
 
 
 def hms(t):
@@ -1521,7 +1598,7 @@ def hms(t):
 
 
 def sync_audio(video, srt, audio, out=None, model=None, language=None, video_track=0, audio_track=0,
-               fill=True, keep_pitch=True, transcript=None, say=print, stop=None):
+               fill=True, keep_pitch=True, transcript=None, say=print, stop=None, check_original=True):
     ref = clean_ref(S.parse_srt(srt))
     video_len, _ = probe(video, video_track)
     _, ch = probe(audio, audio_track)
@@ -1540,6 +1617,21 @@ def sync_audio(video, srt, audio, out=None, model=None, language=None, video_tra
             asr = transcribe(audio, audio_track, model, language, tmp, say, stop)
             S.write_srt(cache, asr)
         check(stop)
+        voice = None
+        if check_original:
+            heard = os.path.splitext(audio)[0] + f".orijinal{video_track}.dokum.srt"
+            try:
+                if os.path.isfile(heard):
+                    say(f"Hazır döküm kullanılıyor: {os.path.basename(heard)}")
+                    voice = S.parse_srt(heard)
+                else:
+                    say("Videonun orijinal sesi de taranıyor (konuşma zamanları için, bir kez)…")
+                    voice = transcribe(video, video_track, model, None, tmp, say, stop)
+                    S.write_srt(heard, voice)
+            except S.Stopped:
+                raise
+            except Exception as e:  # noqa: BLE001
+                say(f"Orijinal ses taranamadı, altyazı zamanlarıyla devam ediliyor: {e}")
         say("Döküm altyazıyla eşleştiriliyor…")
         a, parts, rep = fit_segments(asr, ref)
         say(f"Hız oranı {a:.5f}, {len(parts)} parça. Ses dosyaları açılıyor…")
@@ -1584,7 +1676,7 @@ def sync_audio(video, srt, audio, out=None, model=None, language=None, video_tra
         m = len(low_d) // HOP
         loud = np.sqrt((low_d[:m * HOP].reshape(m, HOP).astype(np.float32) ** 2).mean(1))
         loud = np.convolve(loud, np.ones(15) / 15, mode="same")
-        checked = plan_checked(parts, fd, fo, loud, len(dub) / SR, video_len, asr, ref, a)
+        checked = plan_checked(parts, fd, fo, loud, len(dub) / SR, video_len, asr, ref, a, voice)
         if checked:
             pieces, cuts = checked
         else:
@@ -1621,7 +1713,8 @@ def sync_audio(video, srt, audio, out=None, model=None, language=None, video_tra
         lines.append(f"Boşluk: {hms(g0)} - {hms(g1)} ({g1 - g0:.1f} sn) "
                      + ("orijinal sesle dolduruldu" if fill else "sessiz"))
     if cuts:
-        lines.extend(review(pieces, cuts, asr, ref, a))
+        lines.append("" if voice else "Not: orijinal ses dökümü yok, konuşma zamanları altyazıdan alındı.")
+        lines.extend(review(pieces, cuts, asr, ref, a, voice))
     text = "\n".join(lines)
     with open(out + ".rapor.txt", "w", encoding="utf-8") as f:
         f.write(text + "\n")
