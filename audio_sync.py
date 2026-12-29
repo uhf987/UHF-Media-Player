@@ -1370,7 +1370,33 @@ def evidence(cand, parts, fd, fo, asr, ref, a, n, voice=None):
     talk = np.stack([shifted(video, b, n) for b in cand])
     term = np.where(dub, np.where(talk, 1.0, -1.0), np.where(talk, -0.25, 0.1))
     e += weight * (STEP / FPS_F) * (term - term.mean(axis=0))
-    return e.T                                             # (adım, kayma)
+    return e.T, scale                                      # e: (adım, kayma)
+
+
+def settle_cut(fd, fo, loud, asr, a, b0, b1, u, lo, hi, scale):
+    """Kesim, dublajın konuşmasız bir boşluğuna düşüyorsa boşluğun neresinde olduğu konuşma
+    zamanlarından anlaşılamaz; oradaki ses efektine/müziğe bakılır. Ses bir yeri açıkça gösteriyorsa
+    orası, göstermiyorsa önceki satırdan sonraki ilk sakin an seçilir (ardından gelen ses efekti
+    sonraki sahneye aittir). -> yeni kesim anı (dublaj sn) | None"""
+    before = [a * c["end"] for c in asr if a * c["start"] < u - 0.2]
+    after = [a * c["start"] for c in asr if a * c["start"] >= u - 0.5]
+    if not before or not after:
+        return None
+    start = max(max(before) + 0.15, lo - 1.0)
+    end = min(min(after) - 0.15, hi + 1.0)
+    i0, i1 = int(start * FPS_F), min(int(end * FPS_F), len(fd), len(loud))
+    if i1 - i0 < FPS_F:
+        return None
+    # gain[i]: kesim i0 + i karesindeyken eski kaymaya göre kazanılan ses uyumu
+    d = _similarity(fd, fo, i0, i1, b0) - _similarity(fd, fo, i0, i1, b1)
+    gain = np.concatenate([[0.0], np.cumsum(d)])
+    best = np.flatnonzero(gain >= gain.max() - 0.05 * scale * FPS_F)
+    if gain.max() - gain.min() > 0.4 * scale * FPS_F and best[-1] - best[0] < FPS_F:
+        return (i0 + int(best[0])) / FPS_F
+    w = loud[i0:i1]
+    floor = float(w.min())
+    quiet = np.flatnonzero(w <= floor + 0.2 * (float(np.median(w)) - floor))
+    return (i0 + int(quiet[0])) / FPS_F
 
 
 def switch_cost(asr, a, loud, n):
@@ -1395,7 +1421,7 @@ def plan_checked(parts, fd, fo, loud, dub_len, video_len, asr, ref, a, voice=Non
     if voice:
         cand = speech_shifts(cand, asr, voice, a, n)
     K = len(cand)
-    e = evidence(cand, parts, fd, fo, asr, ref, a, n, voice)
+    e, scale = evidence(cand, parts, fd, fo, asr, ref, a, n, voice)
     cost = switch_cost(asr, a, loud, n)
     b = np.array(cand)
     drop = np.maximum(b[:, None] - b[None, :], 0.0)        # [eski, yeni]: dublajda fazlalık (seyrek)
@@ -1421,28 +1447,38 @@ def plan_checked(parts, fd, fo, loud, dub_len, video_len, asr, ref, a, voice=Non
     for t in range(n - 1, 0, -1):
         path[t - 1] = back[t, path[t]]
 
-    edges = [0] + list(np.flatnonzero(np.diff(path)) + 1) + [n]
+    edges = [0] + [int(x) for x in np.flatnonzero(np.diff(path)) + 1] + [n]
+    spans = []                                             # her kesimin belirsizlik aralığı
+    for m in range(1, len(edges) - 1):
+        t0, t1 = edges[m], edges[m + 1]
+        j, k = path[t0 - 1], path[t0]
+        lim0, lim1 = max(1, edges[m - 1] + 1), min(n, t1)
+        total = F[lim0 - 1:lim1 - 1, j] - cost[lim0:lim1] - extra[j, k] + B[lim0:lim1, k]
+        i0 = i1 = min(max(t0 - lim0, 0), len(total) - 1)
+        near = total >= total[i0] - 1.5
+        while i0 > 0 and near[i0 - 1]:
+            i0 -= 1
+        while i1 < len(near) - 1 and near[i1 + 1]:
+            i1 += 1
+        spans.append((j, k, (lim0 + i0) * STEP / FPS_F, (lim0 + i1) * STEP / FPS_F))
+    starts = [t * STEP / FPS_F for t in edges[:-1]]
+    states = [int(path[t]) for t in edges[:-1]]
+    for m, (j, k, lo, hi) in enumerate(spans, 1):
+        if b[k] > b[j]:                                    # videoda fazladan sahne
+            u = settle_cut(fd, fo, loud, asr, a, b[j], b[k], starts[m], lo, hi, scale)
+            after = starts[m + 1] if m + 1 < len(starts) else dub_len
+            if u is not None and starts[m - 1] < u < after:
+                starts[m] = u
     pieces, cuts, pos = [], [], 0.0
-    for m, (t0, t1) in enumerate(zip(edges, edges[1:])):
-        k = path[t0]
-        u0 = t0 * STEP / FPS_F
-        u1 = dub_len if t1 == n else t1 * STEP / FPS_F
+    for m, (u0, u1) in enumerate(zip(starts, starts[1:] + [dub_len])):
+        k = states[m]
         v0, v1 = max(u0 + b[k], pos, 0.0), min(u1 + b[k], video_len)
         if v1 - v0 > 0.1:
             pieces.append((float(v0), float(v1), float(v0 - b[k])))
             pos = v1
         if m:
-            j = path[t0 - 1]
-            lim0, lim1 = max(1, edges[m - 1]), min(n, t1)
-            total = F[lim0 - 1:lim1 - 1, j] - cost[lim0:lim1] - extra[j, k] + B[lim0:lim1, k]
-            near = total >= total[t0 - lim0] - 1.5
-            i0 = i1 = t0 - lim0
-            while i0 > 0 and near[i0 - 1]:
-                i0 -= 1
-            while i1 < len(near) - 1 and near[i1 + 1]:
-                i1 += 1
-            cuts.append({"u": u0, "from": float(b[j]), "to": float(b[k]),
-                         "lo": (lim0 + i0) * STEP / FPS_F, "hi": (lim0 + i1) * STEP / FPS_F})
+            j, _, lo, hi = spans[m - 1]
+            cuts.append({"u": u0, "from": float(b[j]), "to": float(b[k]), "lo": lo, "hi": hi})
     return pieces, cuts
 
 
@@ -1590,7 +1626,7 @@ def audit(pieces, parts, asr, ref, a, tol=0.4):
     return out, (ok / tot if tot else None)
 
 
-VERSION = "audio_sync 2026-12-29 a"
+VERSION = "audio_sync 2026-12-29 b"
 
 
 def hms(t):
